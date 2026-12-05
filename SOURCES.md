@@ -1,0 +1,41 @@
+# LiquidityGuard AI — 規則依據、資料來源與自訂假設清單 (`SOURCES.md`)
+
+本文件集中管理系統中每一項公式、門檻與參數之依據，明確區分「IBKR 官方規範」、「歷史資料計算值」與「本專案自訂警戒門檻／假設值」。
+
+---
+
+## 1. IBKR 官方規範與定義（已查證）
+
+| 項目 | 內容與公式 | 官方說明連結 |
+| :--- | :--- | :--- |
+| **超額流動性 (`Excess Liquidity`)** | 證券帳戶公式：`Equity with Loan Value (ELV) - Maintenance Margin Requirement (MMR)`。代表帳戶高於維持保證金要求的緩衝金額。 | https://www.ibkrcampus.com/campus/glossary/excess-liquidity/ |
+| **盤中即時自動平倉（無傳統追繳寬限期）** | IBKR 不發放給予數日補錢期限的傳統保證金追繳通知 (Margin Call)；一旦 `Excess Liquidity < 0`，帳戶即屬保證金違規，系統可隨時自動以市價單平倉至恢復合規。 | https://www.interactivebrokers.com/en/trading/margin-requirements.php |
+| **系統禮貌性提醒 (`Cushion < 10%`)** | 當 `Excess Liquidity` 低於淨清算價值 (`NLV`) 約 `10%` 時，IBKR 訊息中心會發送自動提醒；官方聲明此僅為禮貌性通知 (Courtesy Alert)，不構成追繳寬限期保證。 | https://www.interactivebrokers.com/en/trading/margin-requirements.php |
+| **報價資料類型 (`MarketDataType`)** | TWS API `reqMarketDataType`：`1` = 即時 (Live)、`2` = 凍結 (Frozen，休市收盤快照)、`3` = 延遲 15~20 分鐘 (Delayed)、`4` = 延遲凍結 (Delayed-Frozen)。 | https://interactivebrokers.github.io/tws-api/market_data_type.html |
+| **跨幣別換匯與外幣負餘額利息** | 非基準幣別正現金折算保證金抵押時會依幣別波動度扣減折價 (Haircut)；負現金餘額按 IBKR Benchmark 加減點差計收融資利息。 | https://www.interactivebrokers.com/en/accounts/fees/pricing-interest-rates.php |
+
+---
+
+## 2. 本專案自訂警戒門檻與指標（非 IBKR 官方強平規則）
+
+| 指標／門檻 | 設定值 | 說明 |
+| :--- | :--- | :--- |
+| **Cushion 紅黃綠燈門檻** | 綠燈 `>= 15%`、黃燈 `10% ~ 15%`、紅燈 `< 10%` | **本專案自訂警戒門檻**（其中 `10%` 參考 IBKR 禮貌性提醒線；IBKR 實際觸發自動平倉門檻為 `Excess Liquidity < 0`）。 |
+| **等效維持率 (`ELV ÷ MMR`)** | `EquityWithLoanValue / MaintMarginReq × 100%` | **本專案自訂輔助指標**，分子與 IBKR 官方 `Excess Liquidity = ELV - MMR` 一致，方便習慣看維持率百分比的台灣操盤人直覺對照（`100%` 對應 `Excess Liquidity = 0`）。 |
+| **組合 Beta 加權槓桿上限** | 警戒 `> 2.2x`、攔截 `> 2.75x` | **本專案自訂風控門檻**，只加總有實際 Beta 的股票部位，並同步顯示 Beta 市值涵蓋率。 |
+| **單筆停損風險預算** | 警戒 `> 2.0% NLV`、攔截 `> 3.5% NLV` | **本專案自訂風控門檻**，預設停損距離為 `2 × ATR(14)`（簡單平均真實波幅）。 |
+| **報價新鮮度時效** | `<= 60 秒` | **使用者核准之本專案防呆規則**（`received_at` 為本程式收到報價時間，並搭配 IBKR `marketDataType` 與 `liquidHours` 交易時段共同判定）。 |
+| **限價偏離防呆檢查** | 買價高於 Ask `> 1%` 或賣價低於 Bid `< -1%` | **本專案自訂防呆門檻**，觸發時要求二次勾選確認，防止打錯小數點。 |
+
+---
+
+## 3. 風險參數計算方法與缺資料處理
+
+| 欄位 | 本機聯網模式 (`live`) | 示範模式 (`demo`) | 自訂模式 (`custom`) | 缺資料時之處理 (`missing`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Beta** | Yahoo 5 年月還原股價 (`adjclose`) 對 `SPY` 迴歸（至少 24 個月） | 內建示範清單（表外代號為 `missing`） | 使用者手動輸入 | 不填預設值；壓力測試以中性值 `1.0` 與**日線波動度比上界 $\sigma_i / \sigma_{\text{SPY}}$**（至少 20 日；不足 20 日才退回自訂保守值 `2.0`）跑兩次給出區間，取較差者判定。 |
+| **ATR(14)** | 近 14 日真實波幅簡單平均 (SMA of True Range) | 內建示範清單 | 使用者手動輸入 | `None`；停損風險與最大安全股數顯示「無法評估」。 |
+| **20 日均成交額 (`ADV`)** | 近 20 日 `收盤價 × 成交量` 平均 | 內建示範清單 | 使用者手動輸入 | `None`；市場流動性評級顯示「無法評估」。 |
+| **買賣價差 (`spread_bps`)** | 即時報價 `(Ask - Bid) / 中間價` | 內建示範清單 | 使用者手動輸入 | `None`（不再依成交量分三級猜測）。 |
+| **單檔初始／維持保證金率** | 標示為 `假設值`（IBKR 無單檔公開查詢 API） | 標示為 `假設值` | 標示為 `自訂` | 帳戶總維持保證金直接採用 IBKR 官方 `MaintMarginReq`，壓力測試取「加法基準」與「比例基準」較大者，絕不反推竄改單檔比率。 |
+| **外幣匯率／折減率／利率** | 匯率取 IBKR `ExchangeRate`；折減率與利率不填預設值 | 內建示範清單（標示 `示範資料`） | 使用者手動輸入 | 缺匯率顯示「缺匯率」；未填折減率或利率顯示「未設定」。 |

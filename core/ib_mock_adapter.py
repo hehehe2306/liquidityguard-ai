@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
-from core.broker_base import BrokerAdapter
+from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
 from core.market_data import MarketDataProvider
 from core.models import (
     AccountSummary,
@@ -13,23 +13,24 @@ from core.models import (
     OrderProposal,
     OrderSide,
     Position,
+    Quote,
 )
 
 
 SCENARIO_DESCRIPTIONS: Dict[str, str] = {
-    "scenario_a_balanced": "劇本 A【穩健跨幣別配置帳戶】：零融資借款、流動性充裕 (Cushion ~84%)，適合展示「美股動態網格規劃」與「下單守門員試算」",
-    "scenario_b_high_leverage": "劇本 B【高槓桿科技股滿倉警戒帳戶】：帳面獲利但集中高 Beta 股且無停損，Cushion 逼近警戒區！適合展示「攔截追高單」與「閃崩動態減倉」",
-    "scenario_c_fx_carry": "劇本 C【借美元買美股之股匯雙殺帳戶】：放台幣與日圓抵押卻借 -$92,000 負美元買美股，適合展示「外幣折價、融資利息拖累與換匯平帳」",
+    "scenario_a_balanced": "劇本 A【穩健跨幣別配置帳戶（模擬）】：零融資借款、流動性充裕 (Cushion ~84%)，適合展示「美股動態網格規劃」與「下單守門員試算」",
+    "scenario_b_high_leverage": "劇本 B【高槓桿科技股滿倉警戒帳戶（模擬）】：帳面獲利但集中高 Beta 股且無停損，Cushion 逼近警戒區！適合展示「攔截追高單」與「閃崩動態減倉」",
+    "scenario_c_fx_carry": "劇本 C【借美元買美股之股匯雙殺帳戶（模擬）】：放台幣與日圓抵押卻借 -$92,000 負美元買美股，適合展示「外幣折價、融資利息拖累與換匯平帳」",
 }
 
 
 class MockIBAdapter(BrokerAdapter):
-    """內建高擬真 IBKR Reg-T 保證金與多幣別清算邏輯模擬器"""
+    """內建 IBKR Reg-T 保證金與多幣別清算邏輯模擬器（所有示範參數均標明來源為 demo / assumption）"""
 
     def __init__(self, market_data: MarketDataProvider, scenario_key: str = "scenario_a_balanced") -> None:
         self.market_data = market_data
         self.scenario_key = scenario_key
-        self.account_id = "DU8829401 (IBKR Paper Sim)"
+        self.account_id = "DU8829401 (模擬帳本)"
         self.positions: List[Position] = []
         self.currencies: List[CurrencyBalance] = []
         self.order_history: List[Dict[str, str | float]] = []
@@ -41,24 +42,22 @@ class MockIBAdapter(BrokerAdapter):
         self.currencies = []
 
         if scenario_key == "scenario_b_high_leverage":
-            # 淨值約 $108k，但持倉總市值高達 ~$310k (槓桿近 2.9x，且多為高 Beta 股、未設停損)
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=-198_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043),
-                CurrencyBalance(currency="TWD", cash_balance=200_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012),
+                CurrencyBalance(currency="USD", cash_balance=-198_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="TWD", cash_balance=200_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
             ]
             self.positions = [
-                self._make_pos("NVDA", 950, 126.0, stop_loss=None),     # ~$131,575, Beta 1.82, 無停損
-                self._make_pos("TSLA", 320, 310.0, stop_loss=None),     # ~$107,200, Beta 2.15, 無停損
-                self._make_pos("PLTR", 650, 61.0, stop_loss=None),      # ~$44,525,  Beta 2.05, 無停損
-                self._make_pos("TQQQ", 340, 78.0, stop_loss=69.0),      # ~$27,880,  3x ETF (75% 保證金!)
+                self._make_pos("NVDA", 950, 126.0, stop_loss=None),
+                self._make_pos("TSLA", 320, 310.0, stop_loss=None),
+                self._make_pos("PLTR", 650, 61.0, stop_loss=None),
+                self._make_pos("TQQQ", 340, 78.0, stop_loss=69.0),
             ]
         elif scenario_key == "scenario_c_fx_carry":
-            # 典型台灣/亞洲投資人誤區：入金台幣與日圓不換匯，直接買美股產生巨額負 USD 借款，外加 USD.JPY 外匯部位
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=-92_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043),
-                CurrencyBalance(currency="TWD", cash_balance=2_600_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012),
-                CurrencyBalance(currency="JPY", cash_balance=7_500_000.0, fx_rate_to_usd=0.00658, collateral_haircut=0.05, borrow_apr=0.018, credit_apr=0.002),
-                CurrencyBalance(currency="EUR", cash_balance=12_000.0, fx_rate_to_usd=1.058, collateral_haircut=0.03, borrow_apr=0.048, credit_apr=0.028),
+                CurrencyBalance(currency="USD", cash_balance=-92_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="TWD", cash_balance=2_600_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
+                CurrencyBalance(currency="JPY", cash_balance=7_500_000.0, fx_rate_to_usd=0.00658, collateral_haircut=0.05, borrow_apr=0.018, credit_apr=0.002, param_source="demo"),
+                CurrencyBalance(currency="EUR", cash_balance=12_000.0, fx_rate_to_usd=1.058, collateral_haircut=0.03, borrow_apr=0.048, credit_apr=0.028, param_source="demo"),
             ]
             self.positions = [
                 self._make_pos("NVDA", 350, 131.0, stop_loss=122.0),
@@ -67,10 +66,9 @@ class MockIBAdapter(BrokerAdapter):
                 self._make_pos("USD.JPY", 40_000, 149.50, stop_loss=146.80),
             ]
         else:
-            # 預設劇本 A：穩健跨幣別配置帳戶 (NLV ~$165k, 適度持股 + 公債緩衝)
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=42_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043),
-                CurrencyBalance(currency="TWD", cash_balance=450_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012),
+                CurrencyBalance(currency="USD", cash_balance=42_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="TWD", cash_balance=450_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
             ]
             self.positions = [
                 self._make_pos("SPY", 80, 585.0, stop_loss=572.0),
@@ -79,37 +77,71 @@ class MockIBAdapter(BrokerAdapter):
                 self._make_pos("TLT", 180, 93.8, stop_loss=89.0),
             ]
 
-    def _make_pos(self, symbol: str, qty: float, avg_cost: float, stop_loss: Optional[float]) -> Position:
+    def _make_pos(self, symbol: str, qty: float, avg_cost: float, stop_loss: Optional[float], fallback_price: Optional[float] = None) -> Position:
         prof = self.market_data.get_profile(symbol)
+        # 劇本載入時若切在 custom 模式尚未填寫價格，保底以示範清單價格或成交價顯示既有部位，但風險係數嚴格保留 missing
+        px = prof.price if prof.price is not None else fallback_price
+        if px is None:
+            from core.market_data import DEFAULT_ASSET_CATALOG
+            px = DEFAULT_ASSET_CATALOG[prof.symbol].price if prof.symbol in DEFAULT_ASSET_CATALOG else avg_cost
         return Position(
             symbol=prof.symbol,
             asset_class=prof.asset_class,
             currency="USD",
             quantity=qty,
             avg_cost=avg_cost,
-            market_price=prof.price,
-            beta=prof.beta,
+            market_price=float(px or avg_cost),
+            beta=prof.effective_beta_neutral,
+            beta_source=prof.beta_source,
+            beta_conservative=prof.beta_conservative,
             atr_14=prof.atr_14,
             adv_usd=prof.adv_usd,
             spread_bps=prof.spread_bps,
             init_margin_rate=prof.init_margin_rate,
             maint_margin_rate=prof.maint_margin_rate,
             stop_loss_price=stop_loss,
+            data_sources=dict(prof.data_sources),
         )
 
     def _refresh_prices(self) -> None:
         for p in self.positions:
             prof = self.market_data.get_profile(p.symbol)
-            p.market_price = prof.price
+            if prof.price is not None:
+                p.market_price = prof.price
             p.atr_14 = prof.atr_14
-            p.beta = prof.beta
+            p.beta = prof.effective_beta_neutral
+            p.beta_source = prof.beta_source
+            p.beta_conservative = prof.beta_conservative
+            p.adv_usd = prof.adv_usd
+            p.spread_bps = prof.spread_bps
+            p.init_margin_rate = prof.init_margin_rate
+            p.maint_margin_rate = prof.maint_margin_rate
+            p.data_sources = dict(prof.data_sources)
 
     def get_positions(self) -> List[Position]:
         self._refresh_prices()
         return [p.model_copy(deep=True) for p in self.positions]
 
     def get_currency_balances(self) -> List[CurrencyBalance]:
-        return [c.model_copy(deep=True) for c in self.currencies]
+        out: List[CurrencyBalance] = []
+        for c in self.currencies:
+            cc = c.model_copy(deep=True)
+            custom_fx = self.market_data.get_custom_fx_params(cc.currency)
+            if custom_fx:
+                if custom_fx.get("fx_rate_to_usd") is not None:
+                    cc.fx_rate_to_usd = custom_fx["fx_rate_to_usd"]
+                if custom_fx.get("collateral_haircut") is not None:
+                    cc.collateral_haircut = custom_fx["collateral_haircut"]
+                if custom_fx.get("borrow_apr") is not None:
+                    cc.borrow_apr = custom_fx["borrow_apr"]
+                if custom_fx.get("credit_apr") is not None:
+                    cc.credit_apr = custom_fx["credit_apr"]
+                cc.param_source = "custom"
+            out.append(cc)
+        return out
+
+    def get_quote(self, symbol: str) -> Optional[Quote]:
+        return self.market_data.get_quote(symbol, broker=None)
 
     def get_account_summary(self) -> AccountSummary:
         self._refresh_prices()
@@ -118,23 +150,25 @@ class MockIBAdapter(BrokerAdapter):
             scenario_name=SCENARIO_DESCRIPTIONS.get(self.scenario_key, self.scenario_key),
             is_live_ib=False,
             positions=self.positions,
-            currencies=self.currencies,
+            currencies=self.get_currency_balances(),
         )
 
     def what_if_margin_impact(self, proposal: OrderProposal) -> Optional[Tuple[float, float, float]]:
-        # 使用本地統一的 Reg-T 精算邏輯
         return None
 
     def execute_order(self, proposal: OrderProposal) -> Dict[str, str | float]:
         self._refresh_prices()
         prof = self.market_data.get_profile(proposal.symbol)
         exec_price = proposal.limit_price if (proposal.limit_price and proposal.limit_price > 0) else prof.price
+        if exec_price is None or exec_price <= 0:
+            raise ValueError(f"標的 {prof.symbol} 無可用報價，請輸入限價或在自訂參數中設定價格。")
         signed_qty = proposal.quantity if proposal.side == OrderSide.BUY else -proposal.quantity
 
-        # 更新現金（STK 買賣收付 USD；FX 現貨調整外匯部位）
         usd_bal = next((c for c in self.currencies if c.currency == "USD"), None)
         if usd_bal is None:
-            usd_bal = CurrencyBalance(currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)
+            usd_bal = CurrencyBalance(
+                currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"
+            )
             self.currencies.insert(0, usd_bal)
 
         if prof.asset_class == AssetClass.STK:
@@ -142,7 +176,7 @@ class MockIBAdapter(BrokerAdapter):
 
         existing = next((p for p in self.positions if p.symbol == prof.symbol), None)
         if existing is None:
-            new_pos = self._make_pos(prof.symbol, signed_qty, exec_price, proposal.stop_loss_price)
+            new_pos = self._make_pos(prof.symbol, signed_qty, exec_price, proposal.stop_loss_price, fallback_price=exec_price)
             self.positions.append(new_pos)
         else:
             new_qty = existing.quantity + signed_qty
@@ -175,8 +209,9 @@ class MockIBAdapter(BrokerAdapter):
         dst = next((c for c in self.currencies if c.currency == to_currency.upper()), None)
         if src is None or dst is None:
             return {"status": "ERROR", "message": f"找不到指定幣別帳戶 ({from_currency} -> {to_currency})"}
+        if src.fx_rate_to_usd is None or dst.fx_rate_to_usd is None:
+            return {"status": "ERROR", "message": f"缺少匯率資料，無法換算 ({from_currency} -> {to_currency})"}
 
-        # 計算買入 to_amount 單位的 to_currency 需要多少 USD 等值，加計 0.2 bps IB IDEALPRO 換匯點差
         usd_needed = to_amount * dst.fx_rate_to_usd * 1.0002
         src_units_needed = usd_needed / src.fx_rate_to_usd
         if src.cash_balance < src_units_needed:
@@ -197,6 +232,29 @@ class MockIBAdapter(BrokerAdapter):
         return record
 
 
+def compute_beta_leverage_and_coverage(
+    positions: List[Position],
+    net_liquidation: float,
+) -> Tuple[float, float, List[str]]:
+    """
+    計算 Beta 加權槓桿與 Beta 涵蓋率（第 3 項）：
+    - 只加總有實際 Beta（beta_source != 'missing'）的股票部位，絕不把缺資料部位假裝成 Beta=0 或 1.35 混進去。
+    - 另回傳涵蓋率 (%) = 有 Beta 之股票絕對市值 ÷ 股票總絕對市值，以及缺 Beta 的代號清單。
+    """
+    stk_positions = [p for p in positions if p.asset_class == AssetClass.STK]
+    total_stk_notional = sum(p.abs_notional_usd for p in stk_positions)
+    covered_stk = [p for p in stk_positions if p.has_beta]
+    missing_syms = [p.symbol for p in stk_positions if not p.has_beta]
+
+    coverage_pct = (sum(p.abs_notional_usd for p in covered_stk) / total_stk_notional * 100.0) if total_stk_notional > 0 else 100.0
+    signed_beta_dollars = sum(p.market_value_usd * p.beta for p in covered_stk)
+    if net_liquidation <= 0:
+        beta_lev = 99.9 if abs(signed_beta_dollars) > 0 else 0.0
+    else:
+        beta_lev = abs(signed_beta_dollars) / net_liquidation
+    return beta_lev, coverage_pct, missing_syms
+
+
 def compute_account_summary_from_holdings(
     account_id: str,
     scenario_name: str,
@@ -205,14 +263,16 @@ def compute_account_summary_from_holdings(
     currencies: List[CurrencyBalance],
 ) -> AccountSummary:
     """依照盈透證券 (IBKR) Reg-T 保證金與跨幣別抵押折扣規則精算帳戶核心流動性指標"""
-    total_cash_usd = sum(c.usd_equivalent for c in currencies)
-    effective_cash_collateral = sum(c.effective_collateral_usd for c in currencies)
+    total_cash_usd = sum((c.usd_equivalent or 0.0) for c in currencies)
+    effective_cash_collateral = sum(
+        (c.effective_collateral_usd if c.effective_collateral_usd is not None else (c.usd_equivalent or 0.0))
+        for c in currencies
+    )
 
     stock_equity = sum(p.market_value_usd for p in positions if p.asset_class == AssetClass.STK)
     fx_unrealized = sum(p.unrealized_pnl_usd for p in positions if p.asset_class == AssetClass.CASH)
 
     net_liquidation = total_cash_usd + stock_equity + fx_unrealized
-    # Equity With Loan Value 扣除跨幣別非美現金的 Haircut 折價
     haircut_deduction = total_cash_usd - effective_cash_collateral
     equity_with_loan = net_liquidation - haircut_deduction
 
@@ -222,28 +282,35 @@ def compute_account_summary_from_holdings(
 
     available_funds = equity_with_loan - init_margin_req
     excess_liquidity = equity_with_loan - maint_margin_req
-    # IB Reg-T SMA (Special Memorandum Account) 近似值：隔夜 Reg-T 50% 要求與可用資金較高者
     reg_t_50_req = sum(0.50 * p.abs_notional_usd for p in positions if p.asset_class == AssetClass.STK)
     sma = equity_with_loan - max(init_margin_req, reg_t_50_req)
     buying_power = max(0.0, available_funds * 4.0) if available_funds > 0 else 0.0
 
-    nlv_safe = max(net_liquidation, 1.0)
-    cushion = excess_liquidity / nlv_safe
-    effective_margin_ratio_pct = (net_liquidation / maint_margin_req * 100.0) if maint_margin_req > 0 else 999.0
-    gross_leverage = gross_position_value / nlv_safe
+    # 補充 A：不使用 max(net_liquidation, 1.0) 掩蓋負淨值；淨值 <= 0 時明確標為負緩衝
+    if net_liquidation <= 0:
+        cushion = -1.0
+        gross_leverage = 99.9 if gross_position_value > 0 else 0.0
+    else:
+        cushion = excess_liquidity / net_liquidation
+        gross_leverage = gross_position_value / net_liquidation
 
-    signed_beta_dollars = sum(p.market_value_usd * p.beta for p in positions)
-    beta_weighted_leverage = abs(signed_beta_dollars) / nlv_safe
+    # 補充 C：等效維持率統一採用 ELV ÷ MMR（與 IBKR 官方 Excess Liquidity = ELV - MMR 分子一致）
+    if maint_margin_req <= 0:
+        effective_margin_ratio_pct = 999.0
+    elif equity_with_loan <= 0:
+        effective_margin_ratio_pct = 0.0
+    else:
+        effective_margin_ratio_pct = (equity_with_loan / maint_margin_req) * 100.0
 
-    # 計算距離強平安全邊際：當 SPY 下跌 d (0 < d < 1) 時：
-    # 每檔市值損失約 V_i * beta_i * d，同時多頭維持保證金亦隨市值縮水減少 V_i * beta_i * m_i * d
-    # 因此每 1% 大盤下跌對 Excess Liquidity 的淨侵蝕斜率約為 sum(V_i * beta_i * (1 - m_i))
+    beta_weighted_leverage, beta_cov_pct, beta_missing = compute_beta_leverage_and_coverage(positions, net_liquidation)
+
+    # 距離強平安全邊際：缺 Beta 的部位以保守 Beta 上界計算侵蝕斜率
     net_liq_erosion_per_100pct_drop = sum(
-        p.market_value_usd * p.beta * (1.0 - p.maint_margin_rate)
+        p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
         for p in positions
-        if p.market_value_usd * p.beta > 0
+        if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
     )
-    if excess_liquidity <= 0:
+    if excess_liquidity <= 0 or net_liquidation <= 0:
         distance_to_liq_pct = 0.0
     elif net_liq_erosion_per_100pct_drop <= 1.0:
         distance_to_liq_pct = 99.9
@@ -273,4 +340,12 @@ def compute_account_summary_from_holdings(
         beta_weighted_leverage=round(beta_weighted_leverage, 2),
         distance_to_liquidation_pct=round(distance_to_liq_pct, 2),
         unprotected_positions_count=unprotected_count,
+        maint_margin_source="ibkr" if is_live_ib else "demo",
+        est_maint_margin_sum=round(maint_margin_req, 2),
+        beta_coverage_pct=round(beta_cov_pct, 1),
+        beta_missing_symbols=beta_missing,
+        official_data_complete=True,
+        missing_official_tags=[],
+        is_paper_account=is_paper_account_id(account_id),
+        real_trading_blocked=is_real_trading_blocked(account_id, is_live_ib),
     )

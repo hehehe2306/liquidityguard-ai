@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import html
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 import plotly.graph_objects as go
@@ -14,14 +15,19 @@ from agent.copilot import (
     LiquidityGuardCopilot,
     SUPPORTED_CLAUDE_MODELS,
     SUPPORTED_GEMINI_MODELS,
+    check_provider_models,
 )
 from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
 from core.ib_live_adapter import LiveIBAdapter
 from core.ib_mock_adapter import MockIBAdapter, SCENARIO_DESCRIPTIONS
 from core.market_data import DEFAULT_ASSET_CATALOG, MarketDataProvider
-from core.models import OrderProposal, OrderSide, OrderType, RiskVerdict
-from core.risk_engine import PreTradeRiskGatekeeper
+from core.models import OrderProposal, OrderSide, OrderType, RiskVerdict, source_label
+from core.risk_engine import (
+    PreTradeRiskGatekeeper,
+    check_limit_price_collar,
+    evaluate_quote_gate,
+)
 from core.stress_tester import PortfolioStressTester
 
 load_dotenv()
@@ -33,7 +39,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 自訂專業金融深色介面微調樣式
 st.markdown(
     """
     <style>
@@ -72,13 +77,14 @@ st.markdown(
     .verdict-pass { background: rgba(16, 185, 129, 0.15); border-left: 5px solid #10b981; padding: 0.85rem 1.1rem; border-radius: 6px; }
     .verdict-warn { background: rgba(245, 158, 11, 0.15); border-left: 5px solid #f59e0b; padding: 0.85rem 1.1rem; border-radius: 6px; }
     .verdict-reject { background: rgba(239, 68, 68, 0.18); border-left: 5px solid #ef4444; padding: 0.85rem 1.1rem; border-radius: 6px; }
+    .verdict-unavail { background: rgba(148, 163, 184, 0.15); border-left: 5px solid #94a3b8; padding: 0.85rem 1.1rem; border-radius: 6px; }
     .philosophy-banner {
         background: linear-gradient(90deg, rgba(14,116,144,0.28) 0%, rgba(30,41,59,0.55) 100%);
         border: 1px solid rgba(56, 189, 248, 0.35);
         padding: 0.7rem 1.05rem;
         border-radius: 8px;
         margin-bottom: 0.9rem;
-        font-size: 0.9rem;
+        font-size: 0.88rem;
         line-height: 1.55;
     }
     .kpi-grid {
@@ -88,14 +94,10 @@ st.markdown(
         margin-bottom: 1rem;
     }
     @media (max-width: 1320px) {
-        .kpi-grid {
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-        }
+        .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 720px) {
-        .kpi-grid {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
+        .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     .kpi-card {
         background: #131c2e;
@@ -108,9 +110,10 @@ st.markdown(
     }
     .kpi-label { font-size: 0.78rem; color: #94a3b8; margin-bottom: 4px; font-weight: 500; }
     .kpi-val { font-size: 1.42rem; font-weight: 700; color: #f8fafc; line-height: 1.25; margin-bottom: 6px; }
+    .kpi-val-muted { font-size: 1.42rem; font-weight: 700; color: #94a3b8; line-height: 1.25; margin-bottom: 6px; }
     .kpi-sub {
         display: inline-block;
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         padding: 2px 8px;
         border-radius: 999px;
         width: fit-content;
@@ -135,7 +138,7 @@ st.markdown(
 
 
 def render_fin_table(rows: List[Dict[str, Any]]) -> None:
-    """渲染高質感深色金融報表（純原生 HTML，完全免除 Windows Smart App Control 對 pandas/pyarrow DLL 的封鎖）"""
+    """渲染深色金融報表（純原生 HTML，免除 Windows Smart App Control 對 pandas/pyarrow DLL 的封鎖）"""
     if not rows:
         return
     headers = list(rows[0].keys())
@@ -148,17 +151,14 @@ def render_fin_table(rows: List[Dict[str, Any]]) -> None:
     st.markdown(table_html, unsafe_allow_html=True)
 
 
-# ----------------------------------------------------------------------
-# Session State 初始化
-# ----------------------------------------------------------------------
 def init_state() -> None:
-    if "market_data" not in st.session_state:
-        st.session_state.market_data = MarketDataProvider(use_live_yfinance=False)
-    if "mock_broker" not in st.session_state:
+    if "market_data" not in st.session_state or not hasattr(st.session_state.market_data, "data_mode"):
+        st.session_state.market_data = MarketDataProvider(data_mode="demo")
+    if "mock_broker" not in st.session_state or not hasattr(st.session_state.mock_broker, "get_quote"):
         st.session_state.mock_broker = MockIBAdapter(
             st.session_state.market_data, scenario_key="scenario_a_balanced"
         )
-    if "live_broker" not in st.session_state:
+    if "live_broker" not in st.session_state or not hasattr(st.session_state.live_broker, "get_quote"):
         st.session_state.live_broker = LiveIBAdapter(
             st.session_state.market_data,
             host=os.getenv("IB_HOST", "127.0.0.1"),
@@ -167,15 +167,19 @@ def init_state() -> None:
         )
     if "ib_mode" not in st.session_state:
         st.session_state.ib_mode = os.getenv("IB_MODE", "mock")
+    if "verified_models" not in st.session_state:
+        st.session_state.verified_models = {}
+    if "model_check_msg" not in st.session_state:
+        st.session_state.model_check_msg = ""
     if "chat_messages" not in st.session_state:
         st.session_state.chat_messages = [
             {
                 "role": "assistant",
                 "content": (
-                    "你好！我是 **LiquidityGuard AI 首席風控官**。\n\n"
-                    "與一般只看「價格漲跌加速度」追高殺低的機器人不同，我以 **盈透證券 (IBKR) 帳戶超額流動性 (Excess Liquidity)**、"
-                    "**風險係數 (Beta & ATR)**、**市場流動性深度 (ADV)** 與 **破網停損壓力** 為核心決策依據。\n\n"
-                    "你可以直接點選上方的**展示快捷指令**，或輸入任何交易想法（例如：`我想買進 300 股 TSLA`、`幫我評估 NVDA 網格`、`檢查外匯負美元風險`）！"
+                    "你好！我是 **LiquidityGuard AI 帳戶流動性風控助理**。\n\n"
+                    "本系統不以「價格漲跌加速度」追高殺低，而是依據工具回傳的 **IBKR 超額流動性 (Excess Liquidity)**、"
+                    "**風險係數 (Beta & ATR)**、**市場流動性 (ADV)** 與 **破網停損壓力** 進行量化檢核，並明確標示每一筆數據的來源。\n\n"
+                    "你可以點選上方的**展示快捷指令**，或輸入任何交易想法（例如：`我想買進 300 股 TSLA`、`幫我評估 NVDA 網格`、`檢查外匯負美元風險`）！"
                 ),
                 "provider": "System Ready",
                 "tools": [],
@@ -197,42 +201,41 @@ def get_active_broker():
 
 
 # ----------------------------------------------------------------------
-# 左側控制欄：雙模式 IBKR 連線、期末展示劇本切換、AI 引擎設定
+# 左側控制欄：1. 帳本來源  2. 風險與行情資料來源（示範 / 聯網 / 自訂）  3. AI 模型
 # ----------------------------------------------------------------------
+market_data: MarketDataProvider = st.session_state.market_data
+
 with st.sidebar:
     st.markdown("## 🛡️ LiquidityGuard AI")
-    st.caption("以帳戶資金流動性為核心之 IBKR 智能交易輔助系統")
+    st.caption("以帳戶資金流動性為核心之 IBKR 風險檢核與輔助系統")
     st.divider()
 
-    st.markdown("### 1️⃣ 盈透證券 (IBKR) 串接模式")
+    st.markdown("### 1️⃣ 盈透證券 (IBKR) 帳本模式")
     mode_choice = st.radio(
         "選擇帳本來源",
         options=["mock", "live"],
-        format_func=lambda x: "🧪 內建高擬真模擬帳戶 (Demo 推薦)" if x == "mock" else "🔌 真實串接 IB TWS / Gateway",
+        format_func=lambda x: "🧪 內建模擬帳本 (雲端公開展示 / 離線)" if x == "mock" else "🔌 真實串接 IB TWS / Gateway (本機)",
         index=0 if st.session_state.ib_mode == "mock" else 1,
     )
     st.session_state.ib_mode = mode_choice
 
     if mode_choice == "mock":
         selected_scen = st.selectbox(
-            "🎭 一鍵切換期末 Demo 操盤劇本",
+            "🎭 切換模擬操盤劇本",
             options=list(SCENARIO_DESCRIPTIONS.keys()),
             format_func=lambda k: SCENARIO_DESCRIPTIONS[k].split("：")[0],
             index=list(SCENARIO_DESCRIPTIONS.keys()).index(st.session_state.mock_broker.scenario_key),
         )
         st.caption(SCENARIO_DESCRIPTIONS[selected_scen].split("：")[1])
-        col_s1, col_s2 = st.columns(2)
         if selected_scen != st.session_state.mock_broker.scenario_key:
             st.session_state.mock_broker.load_scenario(selected_scen)
             st.session_state.pending_orders = []
             st.session_state.gemini_prev_id = None
             st.rerun()
-        if col_s1.button("🔄 重置此劇本", width="stretch"):
+        if st.button("🔄 重置此模擬劇本", width="stretch"):
             st.session_state.mock_broker.load_scenario(selected_scen)
             st.session_state.pending_orders = []
             st.rerun()
-        use_yf = col_s2.toggle("即時行情", value=st.session_state.market_data.use_live_yfinance, help="開啟後透過 yfinance 更新最新美股報價與 ATR；關閉則使用穩定離線快照")
-        st.session_state.market_data.use_live_yfinance = use_yf
     else:
         ib_host = st.text_input("TWS / Gateway Host", value=st.session_state.live_broker.host)
         c_p1, c_p2 = st.columns(2)
@@ -250,35 +253,136 @@ with st.sidebar:
                     st.rerun()
                 else:
                     st.error(msg)
-            st.info("尚未連線時，畫面暫以模擬帳本預覽；連線成功後即自動切換為真實 TWS 帳戶與 `whatIfOrder` 保證金試算。")
+            st.info("尚未連線時，畫面暫以模擬帳本預覽；連線成功後即自動切換為真實 TWS 帳戶。")
         else:
-            st.success(f"🟢 已連線 TWS ({ib_host}:{ib_port})")
+            acct_now = st.session_state.live_broker.current_account_id
+            if acct_now.upper().startswith("D"):
+                st.success(f"🟢 已連線模擬帳戶 `{acct_now}` ({ib_host}:{ib_port})")
+            else:
+                st.warning(f"🔒 已連線真實帳戶 `{acct_now}` — 所有送單與換匯按鈕已自動鎖定保護")
             if st.button("中斷連線", width="stretch"):
                 st.session_state.live_broker.disconnect()
                 st.rerun()
 
     st.divider()
-    st.markdown("### 2️⃣ AI 風控官模型設定")
+    st.markdown("### 2️⃣ 風險係數與行情來源")
+    data_mode_sel = st.radio(
+        "選擇風險參數模式",
+        options=["demo", "live", "custom"],
+        format_func=lambda m: {
+            "demo": "📦 內建示範資料 (雲端公開展示適用)",
+            "live": "🌐 本機聯網計算 (Yahoo 還原價 + 波動度比)",
+            "custom": "✏️ 手動自訂參數 (自由設定標的與外幣)",
+        }[m],
+        index=["demo", "live", "custom"].index(market_data.data_mode),
+        help="雲端公開展示請用『內建示範資料』或『手動自訂參數』；『本機聯網計算』限本機 127.0.0.1 執行。",
+    )
+    if data_mode_sel != market_data.data_mode:
+        market_data.data_mode = data_mode_sel
+        st.rerun()
+
+    cons_beta_val = st.slider(
+        "缺資料時之自訂保守 Beta（不足 20 日線時採用）",
+        min_value=1.0,
+        max_value=4.0,
+        value=float(market_data.default_conservative_beta),
+        step=0.1,
+        help="當標的連 20 個交易日的日線都拿不到、無法計算波動度比上界 σ_i/σ_SPY 時，壓力測試保守端採用此自訂假設值。",
+    )
+    market_data.default_conservative_beta = cons_beta_val
+
+    with st.expander("✏️ 新增／覆寫自訂標的與外幣參數", expanded=(data_mode_sel == "custom")):
+        if st.button("📥 載入內建清單作為自訂底稿", width="stretch"):
+            market_data.seed_custom_from_demo()
+            st.toast("已載入示範清單至自訂表，可直接修改任意標的！", icon="✅")
+            st.rerun()
+
+        c_sym = st.text_input("標的代號（如 NVDA, RDDT, USD.JPY）", value="NVDA").strip().upper().replace("/", ".")
+        existing_c = market_data.custom_profiles.get(c_sym) or DEFAULT_ASSET_CATALOG.get(c_sym)
+        cc1, cc2 = st.columns(2)
+        c_px = cc1.number_input("自訂價格 ($)", min_value=0.0, value=float(existing_c.price or 100.0) if existing_c else 100.0, step=1.0)
+        c_beta = cc2.number_input("自訂 Beta (0=未填)", min_value=0.0, value=float(existing_c.beta or 0.0) if existing_c else 1.2, step=0.05)
+        cc3, cc4 = st.columns(2)
+        c_atr = cc3.number_input("自訂 ATR(14) ($)", min_value=0.0, value=float(existing_c.atr_14 or 0.0) if existing_c else 3.5, step=0.1)
+        c_adv_m = cc4.number_input("日均量 ($百萬)", min_value=0.0, value=float((existing_c.adv_usd or 0.0) / 1e6) if existing_c else 500.0, step=10.0)
+        cc5, cc6 = st.columns(2)
+        c_sp = cc5.number_input("買賣價差 (bps)", min_value=0.0, value=float(existing_c.spread_bps or 1.5) if existing_c else 2.0, step=0.5)
+        c_mmr = cc6.number_input("假設維持保證金率", min_value=0.01, max_value=1.0, value=float(existing_c.maint_margin_rate) if existing_c else 0.25, step=0.05)
+
+        b_save1, b_save2 = st.columns(2)
+        if b_save1.button("💾 儲存標的參數", width="stretch"):
+            market_data.set_custom_profile(
+                symbol=c_sym,
+                price=c_px if c_px > 0 else None,
+                beta=c_beta if c_beta > 0 else None,
+                atr_14=c_atr if c_atr > 0 else None,
+                adv_usd=(c_adv_m * 1e6) if c_adv_m > 0 else None,
+                spread_bps=c_sp,
+                init_margin_rate=max(c_mmr, existing_c.init_margin_rate if existing_c else c_mmr),
+                maint_margin_rate=c_mmr,
+            )
+            st.toast(f"已儲存 {c_sym} 自訂參數（來源標記：自訂）", icon="💾")
+            st.rerun()
+        if c_sym in market_data.custom_profiles and b_save2.button("🗑️ 移除此自訂", width="stretch"):
+            market_data.remove_custom_profile(c_sym)
+            st.rerun()
+
+        st.markdown("---")
+        st.caption("💱 **自訂外幣匯率／折減率 (Haircut)／年利率**（供真實模式或自訂試算使用）")
+        fx_ccy = st.selectbox("設定幣別", options=["TWD", "JPY", "EUR", "HKD", "USD"])
+        cur_fx_cfg = market_data.get_custom_fx_params(fx_ccy)
+        fc1, fc2 = st.columns(2)
+        fx_r_in = fc1.number_input(
+            "兌 USD 匯率 (0=不覆寫)",
+            min_value=0.0,
+            value=float(cur_fx_cfg.get("fx_rate_to_usd") or 0.0),
+            format="%.5f",
+        )
+        fx_hc_in = fc2.number_input(
+            "抵押折減率 Haircut (%)",
+            min_value=0.0,
+            max_value=50.0,
+            value=float((cur_fx_cfg.get("collateral_haircut") or 0.0) * 100.0),
+            step=0.5,
+        )
+        fc3, fc4 = st.columns(2)
+        fx_b_in = fc3.number_input("融資借款年利率 (%)", min_value=0.0, max_value=30.0, value=float((cur_fx_cfg.get("borrow_apr") or 0.0) * 100.0), step=0.1)
+        fx_c_in = fc4.number_input("正餘額存款年利率 (%)", min_value=0.0, max_value=30.0, value=float((cur_fx_cfg.get("credit_apr") or 0.0) * 100.0), step=0.1)
+        if st.button("💾 儲存外幣參數", width="stretch"):
+            market_data.set_custom_fx_params(
+                currency=fx_ccy,
+                fx_rate_to_usd=fx_r_in if fx_r_in > 0 else None,
+                collateral_haircut=(fx_hc_in / 100.0),
+                borrow_apr=(fx_b_in / 100.0),
+                credit_apr=(fx_c_in / 100.0),
+            )
+            st.toast(f"已儲存 {fx_ccy} 自訂外幣參數", icon="💱")
+            st.rerun()
+
+    st.divider()
+    st.markdown("### 3️⃣ AI 風控助理設定")
     llm_provider = st.selectbox(
-        "LLM 供應商",
+        "回應引擎",
         options=["gemini", "claude", "offline"],
         format_func=lambda x: {
             "gemini": "Google Gemini (Interactions API)",
             "claude": "Anthropic Claude (Tool Use)",
-            "offline": "內建確定性量化風控引擎 (免金鑰離線)",
+            "offline": "規則引擎（非 AI・免金鑰離線）",
         }[x],
     )
     if llm_provider == "gemini":
-        selected_model = st.selectbox("Gemini 模型", options=SUPPORTED_GEMINI_MODELS, index=0)
+        model_opts = st.session_state.verified_models.get("gemini") or SUPPORTED_GEMINI_MODELS
+        selected_model = st.selectbox("Gemini 模型", options=model_opts, index=0)
         api_key_input = st.text_input(
-            "GEMINI_API_KEY (未填自動啟用離線引擎)",
+            "GEMINI_API_KEY (未填則使用規則引擎)",
             value=os.getenv("GEMINI_API_KEY", ""),
             type="password",
         )
     elif llm_provider == "claude":
-        selected_model = st.selectbox("Claude 模型", options=SUPPORTED_CLAUDE_MODELS, index=0)
+        model_opts = st.session_state.verified_models.get("claude") or SUPPORTED_CLAUDE_MODELS
+        selected_model = st.selectbox("Claude 模型", options=model_opts, index=0)
         api_key_input = st.text_input(
-            "ANTHROPIC_API_KEY (未填自動啟用離線引擎)",
+            "ANTHROPIC_API_KEY (未填則使用規則引擎)",
             value=os.getenv("ANTHROPIC_API_KEY", ""),
             type="password",
         )
@@ -286,53 +390,103 @@ with st.sidebar:
         selected_model = "deterministic-cro-engine"
         api_key_input = ""
 
+    if llm_provider in ("gemini", "claude"):
+        if st.button("🔍 檢查可用模型清單", width="stretch"):
+            ok_m, m_list, m_msg = check_provider_models(llm_provider, api_key_input)
+            st.session_state.model_check_msg = m_msg
+            if ok_m and m_list:
+                st.session_state.verified_models[llm_provider] = m_list
+                st.rerun()
+        if st.session_state.model_check_msg:
+            st.caption(st.session_state.model_check_msg)
+
 
 # ----------------------------------------------------------------------
 # 讀取當前帳戶與持倉快照
 # ----------------------------------------------------------------------
 broker = get_active_broker()
-market_data: MarketDataProvider = st.session_state.market_data
 summary = broker.get_account_summary()
 positions = broker.get_positions()
 currencies = broker.get_currency_balances()
 
+with st.sidebar:
+    with st.expander("📋 目前假設值與規則依據清單"):
+        st.markdown(
+            f"- **資料模式**：`{source_label(market_data.data_mode)}`（自訂標的 `{len(market_data.custom_profiles)}` 檔）\n"
+            f"- **維持保證金來源**：`{source_label(summary.maint_margin_source)}`\n"
+            f"- **單檔保證金率**：IBKR 無公開單檔 API，持倉表比率皆為 `假設值` 或 `自訂`\n"
+            f"- **15% / 10% Cushion 紅綠燈**：**本專案自訂警戒門檻**（IBKR 官方強平線為 `Excess Liquidity < 0`）\n"
+            f"- **等效維持率**：`ELV ÷ MMR`（本專案自訂指標）\n"
+            f"- **報價時效上限**：`60 秒`（`received_at` 為本程式收到時間）\n"
+            f"- [IBKR Excess Liquidity 官方說明](https://www.ibkrcampus.com/campus/glossary/excess-liquidity/)\n"
+            f"- [IBKR 保證金與利率官方頁](https://www.interactivebrokers.com/en/trading/margin-requirements.php)"
+        )
+
 # ----------------------------------------------------------------------
 # 頂部標題與設計核心橫幅
 # ----------------------------------------------------------------------
-mode_badge = "🟢 LIVE IBKR TWS" if summary.is_live_ib else "🧪 IBKR 模擬帳本"
+if summary.is_live_ib:
+    mode_badge = "🟢 LIVE IBKR (模擬帳戶)" if summary.is_paper_account else "🔒 LIVE IBKR (真實帳戶・唯讀鎖單)"
+else:
+    mode_badge = "🧪 IBKR 模擬帳本"
+
+data_badge = {"demo": "示範資料", "live": "Yahoo 聯網計算", "custom": "自訂參數"}[market_data.data_mode]
 short_acct = summary.account_id.split(" ")[0]
+
 st.markdown(
     f"""
     <div class="hero-bar">
         <div class="hero-title">🛡️ LiquidityGuard AI — 盈透證券 (IBKR) 帳戶流動性核心風控戰情室</div>
-        <div class="hero-badge">{mode_badge} ｜ 帳號 {html.escape(short_acct)}</div>
+        <div class="hero-badge">{mode_badge} ｜ 帳號 {html.escape(short_acct)} ｜ 參數：{data_badge}</div>
     </div>
     <div class="philosophy-banner">
     📌 <b>目前載入帳本：</b>{html.escape(summary.scenario_name)}<br>
-    💡 <b>操盤實務核心指引：</b>IBKR 無追繳寬限期，一旦 <code>Excess Liquidity &lt;= $0</code> 即刻觸發盤中演算法強制平倉！本系統拒絕單純看「價格漲跌加速度」追漲殺跌，強制將 <b>風險係數 (Beta / ATR)</b>、<b>市場流動性 (ADV)</b>、<b>維持率緩衝 (Cushion)</b> 與 <b>跨幣別資金水位</b> 納入決策。
+    💡 <b>風控核心與規則來源：</b>依 <a href="https://www.ibkrcampus.com/campus/glossary/excess-liquidity/" target="_blank" style="color:#38bdf8;">IBKR 官方規範</a>，IBKR 不提供傳統數日追繳寬限期，一旦 <code>Excess Liquidity &lt; $0</code> 系統可隨時自動市價平倉（Cushion 低於約 10% 僅發送禮貌提醒，不保證寬限期）。本系統設定之 <b>15% / 10% 警戒燈號</b>與<b>等效維持率 (ELV÷MMR)</b> 為本專案自訂風控指標，拒絕盲目追逐漲跌加速度。
     </div>
     """,
     unsafe_allow_html=True,
 )
 
+if summary.is_live_ib and not summary.official_data_complete:
+    st.error(
+        f"⚠️ **IBKR 官方核心欄位未完整回傳**（缺少：`{', '.join(summary.missing_official_tags)}`）。"
+        "系統不使用估計值冒充官方帳戶數字，下單前審查與送單已自動停用。"
+    )
+
+if summary.real_trading_blocked:
+    st.warning(
+        f"🔒 **實盤資金安全鎖已啟動**：偵測到非 `D` 開頭之真實帳戶（`{summary.account_id}`），"
+        "所有委託送單與一鍵換匯按鈕已強制停用，僅供唯讀風險檢核。"
+    )
+
 # ----------------------------------------------------------------------
-# 帳戶流動性 6 大核心 KPI 指標列 (自適應卡片網格，不截字、不亂加假箭頭)
+# 帳戶流動性 6 大核心 KPI 指標列
 # ----------------------------------------------------------------------
 cushion_pct = summary.cushion * 100.0
 eff_m_str = "999%+" if summary.effective_margin_ratio_pct >= 999 else f"{summary.effective_margin_ratio_pct:.0f}%"
 if cushion_pct >= 15:
-    cushion_cls, cushion_tag = "sub-good", f"🟢 維持率 {eff_m_str}"
+    cushion_cls, cushion_tag = "sub-good", f"🟢 自訂維持率(ELV/MMR) {eff_m_str}"
 elif cushion_pct >= 10:
-    cushion_cls, cushion_tag = "sub-warn", f"🟡 維持率 {eff_m_str}"
+    cushion_cls, cushion_tag = "sub-warn", f"🟡 自訂維持率(ELV/MMR) {eff_m_str}"
 else:
-    cushion_cls, cushion_tag = "sub-bad", f"🔴 維持率 {eff_m_str}"
+    cushion_cls, cushion_tag = "sub-bad", f"🔴 自訂維持率(ELV/MMR) {eff_m_str}"
 
-ex_cls = "sub-good" if summary.excess_liquidity > summary.net_liquidation * 0.15 else ("sub-warn" if summary.excess_liquidity > 0 else "sub-bad")
-lev_cls = "sub-bad" if summary.beta_weighted_leverage > 2.2 else ("sub-warn" if summary.beta_weighted_leverage > 1.5 else "sub-neutral")
+ex_cls = "sub-good" if summary.excess_liquidity > max(0.0, summary.net_liquidation * 0.15) else ("sub-warn" if summary.excess_liquidity > 0 else "sub-bad")
+mmr_src_txt = "IBKR官方" if summary.maint_margin_source == "ibkr" else "模擬估算"
+
+beta_low_cov = summary.beta_coverage_pct < 80.0
+beta_val_cls = "kpi-val-muted" if beta_low_cov else "kpi-val"
+if beta_low_cov:
+    lev_cls = "sub-warn"
+    lev_sub = f"⚠️ 資料不足 (涵蓋 {summary.beta_coverage_pct:.0f}%)"
+else:
+    lev_cls = "sub-bad" if summary.beta_weighted_leverage > 2.2 else ("sub-warn" if summary.beta_weighted_leverage > 1.5 else "sub-neutral")
+    lev_sub = f"原始槓桿 {summary.gross_leverage:.2f}x · 涵蓋 {summary.beta_coverage_pct:.0f}%"
+
 dist_str = "無強平風險 (>95%)" if summary.distance_to_liquidation_pct >= 95.0 else f"SPY -{summary.distance_to_liquidation_pct:.1f}%"
 dist_cls = "sub-good" if summary.distance_to_liquidation_pct >= 25.0 else ("sub-warn" if summary.distance_to_liquidation_pct >= 12.0 else "sub-bad")
 stop_cls = "sub-bad" if summary.unprotected_positions_count > 0 else "sub-good"
-stop_tag = "⚠️ 需補掛 ATR 停損" if summary.unprotected_positions_count > 0 else "🟢 全數受停損保護"
+stop_tag = "⚠️ 需補掛保護停損" if summary.unprotected_positions_count > 0 else "🟢 全數受停損保護"
 
 st.markdown(
     f"""
@@ -345,7 +499,7 @@ st.markdown(
         <div class="kpi-card">
             <div class="kpi-label">超額流動性 (Excess Liq.)</div>
             <div class="kpi-val">${summary.excess_liquidity:,.0f}</div>
-            <div class="kpi-sub {ex_cls}">維持保證金 ${summary.maint_margin_req:,.0f}</div>
+            <div class="kpi-sub {ex_cls}">MMR ${summary.maint_margin_req:,.0f} ({mmr_src_txt})</div>
         </div>
         <div class="kpi-card">
             <div class="kpi-label">IB Cushion 緩衝率</div>
@@ -354,8 +508,8 @@ st.markdown(
         </div>
         <div class="kpi-card">
             <div class="kpi-label">Beta 風險調整後槓桿</div>
-            <div class="kpi-val">{summary.beta_weighted_leverage:.2f}x</div>
-            <div class="kpi-sub {lev_cls}">原始帳面槓桿 {summary.gross_leverage:.2f}x</div>
+            <div class="{beta_val_cls}">{summary.beta_weighted_leverage:.2f}x</div>
+            <div class="kpi-sub {lev_cls}">{lev_sub}</div>
         </div>
         <div class="kpi-card">
             <div class="kpi-label">距離強平可承受大盤跌幅</div>
@@ -372,12 +526,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 折疊式即時視覺化圖表區（Cushion 儀表盤 + 各持倉風險與保證金結構）
+# 折疊式即時視覺化圖表區（Cushion 儀表盤 + 各持倉風險與假設保證金結構）
 with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明細", expanded=True):
     g_col, bar_col = st.columns([1.0, 2.3])
     with g_col:
         st.markdown(
-            "<div style='text-align:center; font-size:0.86rem; color:#cbd5e1; font-weight:600; margin-bottom:2px;'>IB Cushion 緩衝率 (強平生死錶)</div>",
+            "<div style='text-align:center; font-size:0.86rem; color:#cbd5e1; font-weight:600; margin-bottom:2px;'>IB Cushion 緩衝率 (15%/10% 為自訂警戒線)</div>",
             unsafe_allow_html=True,
         )
         gauge_max = 100 if cushion_pct > 50 else 50
@@ -385,7 +539,7 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
             go.Indicator(
                 mode="gauge+number",
                 domain={"x": [0.08, 0.92], "y": [0.06, 0.92]},
-                value=round(cushion_pct, 1),
+                value=round(max(-20.0, cushion_pct), 1),
                 number={"suffix": "%", "font": {"size": 30, "color": "#f8fafc"}},
                 gauge={
                     "axis": {"range": [0, gauge_max], "tickfont": {"size": 11}},
@@ -403,19 +557,37 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
         st.plotly_chart(gauge_fig, width="stretch")
 
     with bar_col:
+        # 第 4 項：並列顯示官方維持保證金、單檔假設估計加總與差距
+        if summary.est_maint_margin_sum is not None:
+            gap_v = summary.maint_margin_gap or 0.0
+            gap_note = ""
+            if summary.is_live_ib and summary.est_maint_margin_sum > 0 and abs(gap_v) > 10:
+                pct_diff = gap_v / summary.est_maint_margin_sum * 100.0
+                gap_note = f"（IBKR 實收比單檔假設比率{'多' if gap_v > 0 else '少'} {abs(pct_diff):.1f}%）"
+            st.caption(
+                f"🔍 **維持保證金對照**：帳戶採用值 `${summary.maint_margin_req:,.0f}`（來源：`{source_label(summary.maint_margin_source)}`） ｜ "
+                f"各持倉假設比率加總 `${summary.est_maint_margin_sum:,.0f}` ｜ 差距 `${gap_v:+,.0f}` {gap_note}"
+            )
         if positions:
             render_fin_table(
                 [
                     {
                         "標的": p.symbol,
                         "數量": f"{p.quantity:g}",
-                        "現價": f"${p.market_price:,.2f}",
+                        "現價": f"${p.market_price:,.2f}" if p.market_price > 0 else "缺報價",
                         "市值": f"${p.market_value_usd:,.0f}",
                         "未實現損益": f"${p.unrealized_pnl_usd:+,.0f}",
-                        "Beta": f"{p.beta:.2f}",
-                        "Beta 曝險": f"${p.abs_notional_usd * p.beta:,.0f}",
-                        "維持保證金": f"${p.maint_margin_req_usd:,.0f}",
-                        "ATR(14)": f"${p.atr_14:,.2f}",
+                        "Beta (來源)": (
+                            "不適用 (FX)"
+                            if p.asset_class.value == "CASH"
+                            else (
+                                f"{p.beta:.2f} ({source_label(p.beta_source)})"
+                                if p.has_beta
+                                else f"缺資料 (保守上界 {p.beta_conservative or market_data.default_conservative_beta:.2f})"
+                            )
+                        ),
+                        "估計維持保證金 (假設比例)": f"${p.maint_margin_req_usd:,.0f} ({p.maint_margin_rate*100:.0f}%)",
+                        "ATR(14)": f"${p.atr_14:,.2f}" if p.atr_14 is not None else "缺資料",
                         "保護停損價": f"${p.stop_loss_price:,.2f}" if p.stop_loss_price else "⚠️ 未設定",
                     }
                     for p in positions
@@ -430,7 +602,7 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
 # ----------------------------------------------------------------------
 tab_ai, tab_gate, tab_grid, tab_stress, tab_fx = st.tabs(
     [
-        "🤖 AI 首席風控官對話 & 審批",
+        "🤖 AI 風控助理對話 & 審批",
         "🚦 下單前風控守門員 (What-If)",
         "🕸️ 美股動態網格 + 破網停損",
         "🌪️ 持倉壓力測試 & 最佳減倉",
@@ -444,8 +616,14 @@ def render_verdict_box(verdict: RiskVerdict, title: str, bullets: List[str]) -> 
         RiskVerdict.PASS: "verdict-pass",
         RiskVerdict.WARNING: "verdict-warn",
         RiskVerdict.REJECT: "verdict-reject",
+        RiskVerdict.UNAVAILABLE: "verdict-unavail",
     }[verdict]
-    icon = {RiskVerdict.PASS: "🟢", RiskVerdict.WARNING: "🟡", RiskVerdict.REJECT: "🔴"}[verdict]
+    icon = {
+        RiskVerdict.PASS: "🟢",
+        RiskVerdict.WARNING: "🟡",
+        RiskVerdict.REJECT: "🔴",
+        RiskVerdict.UNAVAILABLE: "⚪",
+    }[verdict]
     items_html = "".join(f"<li style='margin-top:4px;'>{b}</li>" for b in bullets)
     st.markdown(
         f"<div class='{css}'><b>{icon} {title}</b><ul style='margin-bottom:0;'>{items_html}</ul></div>",
@@ -454,10 +632,21 @@ def render_verdict_box(verdict: RiskVerdict, title: str, bullets: List[str]) -> 
 
 
 # ======================================================================
-# Tab 1: AI 首席風控官對話與 Human-in-the-Loop 委託審批
+# Tab 1: AI 風控助理對話與 Human-in-the-Loop 委託審批
 # ======================================================================
 with tab_ai:
-    st.markdown("#### ⚡ 一鍵體驗展示指令（點擊立即請 AI 風控官調用量化引擎審核）")
+    copilot_preview = LiquidityGuardCopilot(
+        provider=llm_provider,
+        model_name=selected_model,
+        gemini_api_key=api_key_input if llm_provider == "gemini" else None,
+        anthropic_api_key=api_key_input if llm_provider == "claude" else None,
+    )
+    if copilot_preview.will_use_rule_engine:
+        st.caption("ℹ️ **目前回答來源：規則引擎（非 AI）** — 未填入 API 金鑰或選擇離線模式時，由確定性 Python 規則直接彙整量化工具結果。")
+    else:
+        st.caption(f"🤖 **目前回答來源：{llm_provider.upper()} (`{selected_model}`)** — 所有數字皆由本地 Python 工具計算回傳。")
+
+    st.markdown("#### ⚡ 一鍵體驗展示指令（點擊立即調用量化引擎審核）")
     r1_c1, r1_c2 = st.columns(2)
     r2_c1, r2_c2 = st.columns(2)
     quick_prompt = None
@@ -470,38 +659,66 @@ with tab_ai:
     if r2_c2.button("💱 跨幣別負美元與匯率雙殺診斷", width="stretch"):
         quick_prompt = "請分析我帳戶裡的外匯與跨幣別現金水位，有沒有負美元融資利息或股匯雙殺風險？該怎麼換匯平帳？"
 
-    # 顯示待人工核准之委託單 (Human-in-the-Loop)
+    # 待人工核准之委託單 (第 2 項：檢查 60 秒報價時效與真實帳戶鎖定)
     if st.session_state.pending_orders:
-        st.markdown("#### 📝 待人工最終核准之安全委託單 (Human-in-the-Loop Approval)")
+        st.markdown("#### 📝 待人工最終核准之委託單 (Human-in-the-Loop · 報價 60 秒時效)")
+        now_card = datetime.now(timezone.utc)
         for idx, po in enumerate(list(st.session_state.pending_orders)):
             with st.container(border=True):
-                oc1, oc2, oc3 = st.columns([3.5, 1.2, 1.0])
+                oc1, oc2, oc3 = st.columns([3.4, 1.3, 1.0])
                 stop_str = f"${po.stop_loss_price:,.2f}" if po.stop_loss_price else "未附帶"
+                age_sec = (
+                    max(0.0, (now_card - (po.quote_received_at if po.quote_received_at.tzinfo else po.quote_received_at.replace(tzinfo=timezone.utc))).total_seconds())
+                    if po.quote_received_at
+                    else 999.0
+                )
+                is_expired = age_sec > 60.0
+                age_badge = f"⚠️ 已逾時 ({age_sec:.0f}s > 60s)" if is_expired else f"🟢 時效內 ({age_sec:.0f}s)"
+
                 oc1.markdown(
-                    f"**待執行委託：`{po.side.value} {po.quantity:g} {po.symbol}`** ＠ 參考價 `${po.limit_price or 0:,.2f}` ｜ 保護性停損單：`{stop_str}`\n\n"
-                    f"<span style='color:#94a3b8; font-size:0.88rem;'>CRO 審核依據：{po.rationale}</span>",
+                    f"**待執行委託：`{po.side.value} {po.quantity:g} {po.symbol}`** ＠ 限價 `${po.limit_price or 0:,.2f}` ｜ 停損：`{stop_str}` ｜ 報價：`{age_badge}`\n\n"
+                    f"<span style='color:#94a3b8; font-size:0.86rem;'>審核依據：{html.escape(po.rationale)}</span>",
                     unsafe_allow_html=True,
                 )
-                if oc2.button("✅ 確認送入 IBKR", key=f"approve_ord_{idx}", type="primary", width="stretch"):
-                    fill_res = broker.execute_order(po)
-                    st.session_state.pending_orders.pop(idx)
-                    st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
-                    st.rerun()
+                if summary.real_trading_blocked:
+                    oc2.button("🔒 真實帳戶鎖單", key=f"locked_ord_{idx}", disabled=True, width="stretch")
+                elif is_expired:
+                    if oc2.button("🔄 重新審查報價", key=f"recheck_ord_{idx}", width="stretch"):
+                        re_gate = PreTradeRiskGatekeeper()
+                        fresh_check = re_gate.evaluate(broker, market_data, po)
+                        if fresh_check.verdict != RiskVerdict.UNAVAILABLE and fresh_check.submit_allowed and fresh_check.reference_price:
+                            po.limit_price = fresh_check.reference_price
+                            st.toast(f"已更新 {po.symbol} 最新報價 (${po.limit_price:,.2f}) 並重置 60 秒時效！", icon="🔄")
+                        else:
+                            st.error(f"重新審查未通過：{fresh_check.submit_block_reason}")
+                        st.rerun()
+                else:
+                    if oc2.button("✅ 確認送入 IBKR", key=f"approve_ord_{idx}", type="primary", width="stretch"):
+                        latest_q = broker.get_quote(po.symbol)
+                        ok_ev, ok_sub, blk_msg, _ = evaluate_quote_gate(
+                            summary.is_live_ib, summary.is_paper_account, summary.real_trading_blocked, latest_q
+                        )
+                        if not ok_ev or not ok_sub:
+                            st.error(f"送出前報價複檢未通過：{blk_msg}")
+                        else:
+                            fill_res = broker.execute_order(po)
+                            st.session_state.pending_orders.pop(idx)
+                            st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
+                            st.rerun()
                 if oc3.button("取消", key=f"cancel_ord_{idx}", width="stretch"):
                     st.session_state.pending_orders.pop(idx)
                     st.rerun()
 
-    # 對話歷史紀錄呈現
     for msg in st.session_state.chat_messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg.get("tools"):
-                with st.expander(f"🔍 查看 Agent 調用的量化風控工具與精算數據 ({len(msg['tools'])} 次呼叫 · 引擎：{msg.get('provider', '')})"):
+                with st.expander(f"🔍 查看調用的量化風控工具與精算數據 ({len(msg['tools'])} 次呼叫 · 來源：{msg.get('provider', '')})"):
                     for t_log in msg["tools"]:
                         st.markdown(f"**呼叫工具：`{t_log['tool_name']}`** ｜ 參數：`{t_log['arguments']}`")
                         st.json(t_log["result"], expanded=False)
 
-    typed_prompt = st.chat_input("輸入你的交易想法或風控問題（例如：買進 200 股 ILLQ 冷門股安全嗎？ / 賣出 100 股 NVDA 釋放保證金）...")
+    typed_prompt = st.chat_input("輸入你的交易想法或風控問題（例如：買進 200 股 ILLQ 安全嗎？ / 賣出 100 股 NVDA 釋放保證金）...")
     active_prompt = quick_prompt or typed_prompt
 
     if active_prompt:
@@ -509,15 +726,9 @@ with tab_ai:
         with st.chat_message("user"):
             st.markdown(active_prompt)
 
-        copilot = LiquidityGuardCopilot(
-            provider=llm_provider,
-            model_name=selected_model,
-            gemini_api_key=api_key_input if llm_provider == "gemini" else None,
-            anthropic_api_key=api_key_input if llm_provider == "claude" else None,
-        )
         with st.chat_message("assistant"):
-            with st.spinner("LiquidityGuard AI 正在讀取 IBKR 帳戶水位並執行量化風控模型..."):
-                turn_res = copilot.chat(
+            with st.spinner("正在讀取帳戶水位並執行量化風控模型..."):
+                turn_res = copilot_preview.chat(
                     user_message=active_prompt,
                     broker=broker,
                     market_data=market_data,
@@ -545,20 +756,38 @@ with tab_ai:
 # Tab 2: 下單前風控守門員 (Pre-Trade Risk Gatekeeper)
 # ======================================================================
 with tab_gate:
-    st.markdown("#### 🚦 下單前「風控守門員」— 試算保證金衝擊、市場流動性滑價與 ATR 動態停損")
+    st.markdown("#### 🚦 下單前「風控守門員」— 報價時效閘門、保證金衝擊、盤口流動性與 ATR 停損審查")
     f_col, r_col = st.columns([1.15, 2.0])
 
     with f_col:
-        symbol_options = list(DEFAULT_ASSET_CATALOG.keys())
-        sel_sym = st.selectbox(
-            "選擇交易標的（含高 Beta 股、3x 槓桿 ETF、冷門股 ILLQ 與外匯）",
+        symbol_options = list(dict.fromkeys(list(DEFAULT_ASSET_CATALOG.keys()) + list(market_data.custom_profiles.keys()))) + ["➕ 手動輸入其他代號..."]
+        picked_opt = st.selectbox(
+            "選擇交易標的（或測試表外代號缺資料保護）",
             options=symbol_options,
-            format_func=lambda s: f"{s} — {DEFAULT_ASSET_CATALOG[s].name} (Beta {DEFAULT_ASSET_CATALOG[s].beta})",
+            format_func=lambda s: (
+                s
+                if s.startswith("➕")
+                else f"{s} — {(market_data.custom_profiles.get(s) or DEFAULT_ASSET_CATALOG.get(s)).name}"
+            ),
         )
+        if picked_opt.startswith("➕"):
+            sel_sym = st.text_input("輸入美股或外匯代號（例如 RDDT, ARM, USD.JPY）", value="RDDT").strip().upper().replace("/", ".")
+        else:
+            sel_sym = picked_opt
+
+        now_gate = datetime.now(timezone.utc)
         prof_preview = market_data.get_profile(sel_sym)
+        quote_preview = broker.get_quote(sel_sym)
+        q_px = quote_preview.reference_price if quote_preview is not None else None
+        q_age_str = f"{quote_preview.age_seconds(now_gate):.0f} 秒前收到" if quote_preview is not None else "無報價"
+        q_src_str = quote_preview.type_label if quote_preview is not None else "缺資料"
+        px_txt = f"${q_px:,.4f}" if q_px is not None else "無報價"
+        atr_txt = f"${prof_preview.atr_14:,.4f} ({source_label(prof_preview.data_sources.get('atr_14'))})" if prof_preview.atr_14 is not None else "缺資料"
+        adv_txt = f"${prof_preview.adv_usd/1e6:,.1f}M" if prof_preview.adv_usd is not None else "缺資料"
+
         st.caption(
-            f"現價 `${prof_preview.price:,.4f}` ｜ ATR(14) `${prof_preview.atr_14:,.4f}` ｜ "
-            f"IB 維持保證金率 `{prof_preview.maint_margin_rate*100:.1f}%` ｜ 日均量 `${prof_preview.adv_usd/1e6:,.1f}M`"
+            f"報價 `{px_txt}` ｜ 來源 `{q_src_str}`（`{q_age_str}`，本程式接收時間）\n\n"
+            f"ATR(14) `{atr_txt}` ｜ 假設維持保證金率 `{prof_preview.maint_margin_rate*100:.1f}%` ｜ 日均量 `{adv_txt}`"
         )
 
         g_c1, g_c2 = st.columns(2)
@@ -566,13 +795,26 @@ with tab_gate:
         default_qty = 50000.0 if prof_preview.asset_class.value == "CASH" else 200.0
         ord_qty = g_c2.number_input("委託數量 (股 / 外匯單位)", min_value=1.0, value=default_qty, step=10.0)
 
-        auto_atr_stop = (
-            round(max(0.01, prof_preview.price - 2.0 * prof_preview.atr_14), 4)
-            if ord_side == "BUY"
-            else round(prof_preview.price + 2.0 * prof_preview.atr_14, 4)
+        default_lmt = float(q_px) if (q_px is not None and q_px > 0) else 0.0
+        user_lmt = st.number_input(
+            "委託限價 ($, 必填；預設帶入最新報價)",
+            min_value=0.0,
+            value=round(default_lmt, 4),
+            step=0.5 if default_lmt >= 10 else 0.01,
+            key=f"lmt_in_{sel_sym}_{market_data.data_mode}",
         )
-        attach_stop = st.checkbox("附帶保護性停損單 (預設依 2x ATR 波幅計算，取消勾選可測試裸奔警告)", value=True)
-        stop_val = st.number_input("保護性停損價", min_value=0.01, value=float(auto_atr_stop)) if attach_stop else None
+
+        if q_px is not None and prof_preview.atr_14 is not None:
+            auto_atr_stop = (
+                round(max(0.01, q_px - 2.0 * prof_preview.atr_14), 4)
+                if ord_side == "BUY"
+                else round(q_px + 2.0 * prof_preview.atr_14, 4)
+            )
+        else:
+            auto_atr_stop = round(max(0.01, default_lmt * (0.95 if ord_side == "BUY" else 1.05)), 4) if default_lmt > 0 else 1.0
+
+        attach_stop = st.checkbox("附帶保護性停損單 (開倉建議必勾)", value=True)
+        stop_val = st.number_input("保護性停損價 ($)", min_value=0.01, value=float(max(0.01, auto_atr_stop))) if attach_stop else None
 
     with r_col:
         gatekeeper = PreTradeRiskGatekeeper()
@@ -581,10 +823,10 @@ with tab_gate:
             side=OrderSide(ord_side),
             quantity=float(ord_qty),
             order_type=OrderType.LMT,
-            limit_price=prof_preview.price,
+            limit_price=user_lmt if user_lmt > 0 else None,
             stop_loss_price=stop_val,
         )
-        check_res = gatekeeper.evaluate(broker, market_data, proposal_obj)
+        check_res = gatekeeper.evaluate(broker, market_data, proposal_obj, quote_override=quote_preview, now=now_gate)
 
         render_verdict_box(
             check_res.verdict,
@@ -606,38 +848,93 @@ with tab_gate:
         )
         m3.metric(
             "單筆停損風險 (% NLV)",
-            f"{check_res.stop_loss_risk_pct_nlv:.2f}%",
-            f"-${check_res.stop_loss_risk_usd:,.0f} (@ ${stop_val or check_res.suggested_stop_loss:,.2f})",
-            delta_color="inverse" if check_res.stop_loss_risk_pct_nlv > 2.0 else "normal",
+            f"{check_res.stop_loss_risk_pct_nlv:.2f}%" if check_res.stop_loss_risk_pct_nlv is not None else "無法評估",
+            (
+                f"-${check_res.stop_loss_risk_usd:,.0f}"
+                if check_res.stop_loss_risk_usd is not None
+                else "缺 ATR 或停損價"
+            ),
+            delta_color="inverse" if (check_res.stop_loss_risk_pct_nlv or 0.0) > 2.0 else "normal",
         )
         m4.metric(
             "核定最大安全數量",
-            f"{check_res.max_safe_quantity:,.0f}",
-            f"市場流動性 {check_res.market_liquidity_grade.split(' ')[0]}",
+            f"{check_res.max_safe_quantity:,.0f}" if check_res.max_safe_quantity is not None else "無法評估",
+            f"流動性：{check_res.market_liquidity_grade.split(' ')[0]}",
         )
 
+        # 第 2 項必做：限價合理性防呆二次確認
+        collar_triggered, collar_warn_text = check_limit_price_collar(
+            OrderSide(ord_side), user_lmt if user_lmt > 0 else None, quote_preview
+        )
+        collar_confirmed = True
+        if collar_triggered:
+            st.warning(f"⚠️ **限價偏離防呆攔截**：{collar_warn_text}")
+            collar_confirmed = st.checkbox(
+                "我已再次核對委託限價與小數點無誤，確認要以此偏離限價送出",
+                key=f"collar_ack_{sel_sym}_{ord_side}_{user_lmt}",
+            )
+
+        can_click = check_res.submit_allowed and (user_lmt > 0) and collar_confirmed
+        if not check_res.submit_allowed and check_res.submit_block_reason:
+            st.caption(f"🚫 送單按鈕已停用：{check_res.submit_block_reason}")
+        elif user_lmt <= 0:
+            st.caption("🚫 請先輸入大於 0 的委託限價。")
+
         btn_c1, btn_c2 = st.columns(2)
-        if check_res.verdict != RiskVerdict.REJECT:
-            if btn_c1.button("✅ 依目前數量送出委託至 IBKR", key="direct_exec_btn", type="primary", width="stretch"):
+        if btn_c1.button(
+            "✅ 依目前數量與限價送出委託",
+            key="direct_exec_btn",
+            type="primary",
+            disabled=not can_click,
+            width="stretch",
+        ):
+            # 送出前再重新抓取並檢查一次報價新鮮度（防止畫面停留超過 60 秒）
+            re_q = broker.get_quote(sel_sym)
+            ok_ev, ok_sub, blk_reason, _ = evaluate_quote_gate(
+                summary.is_live_ib, summary.is_paper_account, summary.real_trading_blocked, re_q
+            )
+            if not ok_ev or not ok_sub:
+                st.error(f"送出前即時複檢未通過：{blk_reason}")
+            else:
                 broker.execute_order(proposal_obj)
-                st.success(f"已成交：{ord_side} {ord_qty:g} {sel_sym}！")
+                st.success(f"已送出委託：{ord_side} {ord_qty:g} {sel_sym} @ ${user_lmt:,.4f}！")
                 st.rerun()
-        if check_res.max_safe_quantity > 0 and check_res.max_safe_quantity != ord_qty:
-            if btn_c2.button(
-                f"🛡️ 改用 CRO 安全上限 ({check_res.max_safe_quantity:,.0f}) 並附帶 2x ATR 停損下單",
-                key="safe_exec_btn",
-                width="stretch",
-            ):
+
+        safe_q_val = check_res.max_safe_quantity
+        can_click_safe = (
+            can_click
+            and safe_q_val is not None
+            and safe_q_val > 0
+            and safe_q_val != ord_qty
+        )
+        safe_btn_label = (
+            f"🛡️ 改用安全上限 ({safe_q_val:,.0f}) 下單"
+            if (safe_q_val is not None and safe_q_val > 0)
+            else "🛡️ 安全上限下單（目前不適用）"
+        )
+        if btn_c2.button(
+            safe_btn_label,
+            key="safe_exec_btn",
+            disabled=not can_click_safe,
+            width="stretch",
+        ):
+            re_q = broker.get_quote(sel_sym)
+            ok_ev, ok_sub, blk_reason, _ = evaluate_quote_gate(
+                summary.is_live_ib, summary.is_paper_account, summary.real_trading_blocked, re_q
+            )
+            if not ok_ev or not ok_sub:
+                st.error(f"送出前即時複檢未通過：{blk_reason}")
+            else:
                 safe_prop = OrderProposal(
                     symbol=sel_sym,
                     side=OrderSide(ord_side),
-                    quantity=check_res.max_safe_quantity,
+                    quantity=float(safe_q_val or 1.0),
                     order_type=OrderType.LMT,
-                    limit_price=prof_preview.price,
-                    stop_loss_price=check_res.suggested_stop_loss,
+                    limit_price=user_lmt,
+                    stop_loss_price=check_res.suggested_stop_loss or stop_val,
                 )
                 broker.execute_order(safe_prop)
-                st.success(f"已依安全上限成交：{ord_side} {check_res.max_safe_quantity:g} {sel_sym}（停損 ${check_res.suggested_stop_loss:,.2f}）！")
+                st.success(f"已依安全上限送出：{ord_side} {safe_q_val:g} {sel_sym}！")
                 st.rerun()
 
 
@@ -645,22 +942,32 @@ with tab_gate:
 # Tab 3: 美股動態網格 + 破網停損全滿壓力模擬器
 # ======================================================================
 with tab_grid:
-    st.markdown("#### 🕸️ 美股動態網格 + 破網停損壓力測試（驗證跌穿下界全滿倉時是否會先觸發 IB 強平）")
+    st.markdown("#### 🕸️ 美股動態網格 + 破網停損壓力測試（驗證跌穿下界全滿倉時是否會先觸發自動平倉）")
     gc_left, gc_right = st.columns([1.05, 2.15])
 
     with gc_left:
         stk_symbols = [k for k, v in DEFAULT_ASSET_CATALOG.items() if v.asset_class.value == "STK"]
+        for c_k, c_v in market_data.custom_profiles.items():
+            if c_v.asset_class.value == "STK" and c_k not in stk_symbols:
+                stk_symbols.append(c_k)
         grid_sym = st.selectbox("網格標的代號", options=stk_symbols, index=0)
         g_prof = market_data.get_profile(grid_sym)
-        st.caption(f"現價 `${g_prof.price:,.2f}` ｜ 日均波幅 ATR(14) `${g_prof.atr_14:,.2f}` ｜ Beta `{g_prof.beta}`")
+        g_quote = broker.get_quote(grid_sym)
+        g_px = (g_quote.reference_price if g_quote else None) or g_prof.price
+        g_px_txt = f"${g_px:,.2f}" if g_px else "無報價"
+        g_atr_txt = f"${g_prof.atr_14:,.2f}" if g_prof.atr_14 is not None else "缺資料"
+        g_beta_txt = f"{g_prof.beta:.2f}" if g_prof.beta is not None else "缺資料"
+        st.caption(f"參考價 `{g_px_txt}` ｜ ATR(14) `{g_atr_txt}` ｜ Beta `{g_beta_txt}`")
 
         grid_n = st.slider("網格格數 (Grid Count)", min_value=4, max_value=20, value=8)
         grid_shares = st.number_input("每格買入股數 (Shares per Grid)", min_value=1.0, value=30.0, step=5.0)
-        custom_bounds = st.checkbox("手動自訂上下界與破網停損價（未勾選則依 ATR 風險係數自動規劃）", value=False)
+        custom_bounds = st.checkbox("手動自訂上下界與破網停損價（缺 ATR 時請勾選）", value=(g_prof.atr_14 is None))
         if custom_bounds:
-            g_low = st.number_input("網格下界 ($)", value=round(max(1.0, g_prof.price - 3.5 * g_prof.atr_14), 2))
-            g_high = st.number_input("網格上界 ($)", value=round(g_prof.price + 2.5 * g_prof.atr_14, 2))
-            g_stop = st.number_input("破網硬停損價 ($)", value=round(max(0.5, g_low - 1.25 * g_prof.atr_14), 2))
+            base_p = g_px or 100.0
+            base_atr = g_prof.atr_14 or (base_p * 0.03)
+            g_low = st.number_input("網格下界 ($)", value=round(max(1.0, base_p - 3.5 * base_atr), 2))
+            g_high = st.number_input("網格上界 ($)", value=round(base_p + 2.5 * base_atr, 2))
+            g_stop = st.number_input("破網硬停損價 ($)", value=round(max(0.5, g_low - 1.25 * base_atr), 2))
         else:
             g_low, g_high, g_stop = None, None, None
 
@@ -679,72 +986,75 @@ with tab_grid:
 
         render_verdict_box(
             g_res.verdict,
-            f"{g_res.symbol} 網格區間 [${g_res.lower_price:,.2f} ~ ${g_res.upper_price:,.2f}] ｜ 破網停損價 ${g_res.stop_loss_price:,.2f}",
+            (
+                f"{g_res.symbol} 網格區間 [${g_res.lower_price:,.2f} ~ ${g_res.upper_price:,.2f}] ｜ 破網停損價 ${g_res.stop_loss_price:,.2f}"
+                if g_res.verdict != RiskVerdict.UNAVAILABLE
+                else f"{g_res.symbol} 網格模擬停用（資料不足）"
+            ),
             g_res.notes,
         )
-        st.write("")
-
-        gm1, gm2, gm3, gm4 = st.columns(4)
-        gm1.metric("單格間距 / 單格毛利", f"${g_res.grid_step_usd:,.2f} ({g_res.grid_step_pct:.1f}%)", f"每格約賺 ${g_res.est_profit_per_grid_usd:,.1f}")
-        gm2.metric("滿倉最大累積本金", f"${g_res.total_capital_required_usd:,.0f}", f"累積買入 {g_res.total_max_shares:,.0f} 股")
-        gm3.metric(
-            "破網停損點超額流動性",
-            f"${g_res.worst_case_excess_liquidity_at_stop:,.0f}",
-            f"Cushion {g_res.worst_case_cushion_at_stop_pct:.1f}%",
-            delta_color="normal" if g_res.worst_case_excess_liquidity_at_stop > 0 else "inverse",
-        )
-        gm4.metric("CRO 建議安全每格股數", f"{g_res.safe_shares_per_grid:,.0f} 股/格", f"破網總回撤 {g_res.total_loss_at_stop_pct_nlv:.1f}% NLV")
-
-        # 繪製逐格跌穿之超額流動性曲線 vs IB $0 強平生死線
-        lvl_labels = [
-            f"第{r.level_index}格 (${r.trigger_price})" if i < len(g_res.levels) - 1 else f"🛑 破網停損 (${r.trigger_price})"
-            for i, r in enumerate(g_res.levels)
-        ]
-        fig_grid = go.Figure()
-        fig_grid.add_trace(
-            go.Bar(
-                x=lvl_labels,
-                y=[r.projected_maint_margin for r in g_res.levels],
-                name="累積維持保證金需求 (MMR)",
-                marker_color="rgba(245, 158, 11, 0.55)",
+        if g_res.levels:
+            st.write("")
+            gm1, gm2, gm3, gm4 = st.columns(4)
+            gm1.metric("單格間距 / 單格毛利", f"${g_res.grid_step_usd:,.2f} ({g_res.grid_step_pct:.1f}%)", f"每格約賺 ${g_res.est_profit_per_grid_usd:,.1f}")
+            gm2.metric("滿倉最大累積本金", f"${g_res.total_capital_required_usd:,.0f}", f"累積買入 {g_res.total_max_shares:,.0f} 股")
+            gm3.metric(
+                "破網停損點超額流動性",
+                f"${g_res.worst_case_excess_liquidity_at_stop:,.0f}",
+                f"Cushion {g_res.worst_case_cushion_at_stop_pct:.1f}%",
+                delta_color="normal" if g_res.worst_case_excess_liquidity_at_stop > 0 else "inverse",
             )
-        )
-        fig_grid.add_trace(
-            go.Scatter(
-                x=lvl_labels,
-                y=[r.projected_excess_liquidity for r in g_res.levels],
-                mode="lines+markers",
-                name="剩餘超額流動性 (Excess Liquidity)",
-                line=dict(color="#38bdf8", width=3),
-                marker=dict(size=9),
+            gm4.metric("建議安全每格股數", f"{g_res.safe_shares_per_grid:,.0f} 股/格", f"破網總回撤 {g_res.total_loss_at_stop_pct_nlv:.1f}% NLV")
+
+            lvl_labels = [
+                f"第{r.level_index}格 (${r.trigger_price})" if i < len(g_res.levels) - 1 else f"🛑 破網停損 (${r.trigger_price})"
+                for i, r in enumerate(g_res.levels)
+            ]
+            fig_grid = go.Figure()
+            fig_grid.add_trace(
+                go.Bar(
+                    x=lvl_labels,
+                    y=[r.projected_maint_margin for r in g_res.levels],
+                    name="累積維持保證金需求 (MMR)",
+                    marker_color="rgba(245, 158, 11, 0.55)",
+                )
             )
-        )
-        fig_grid.add_hline(
-            y=0,
-            line_dash="dash",
-            line_color="#ef4444",
-            annotation_text="IB 強制平倉線 ($0 Excess Liquidity)",
-            annotation_position="bottom right",
-        )
-        fig_grid.update_layout(
-            title="股價逐格跌穿至破網停損價之【超額流動性 vs. 維持保證金】壓力曲線",
-            height=340,
-            margin=dict(l=20, r=20, t=45, b=20),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(15,23,42,0.5)",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        )
-        st.plotly_chart(fig_grid, width="stretch")
+            fig_grid.add_trace(
+                go.Scatter(
+                    x=lvl_labels,
+                    y=[r.projected_excess_liquidity for r in g_res.levels],
+                    mode="lines+markers",
+                    name="剩餘超額流動性 (Excess Liquidity)",
+                    line=dict(color="#38bdf8", width=3),
+                    marker=dict(size=9),
+                )
+            )
+            fig_grid.add_hline(
+                y=0,
+                line_dash="dash",
+                line_color="#ef4444",
+                annotation_text="IBKR 自動平倉線 ($0 Excess Liquidity)",
+                annotation_position="bottom right",
+            )
+            fig_grid.update_layout(
+                title="股價逐格跌穿至破網停損價之【超額流動性 vs. 維持保證金】壓力曲線",
+                height=340,
+                margin=dict(l=20, r=20, t=45, b=20),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(15,23,42,0.5)",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_grid, width="stretch")
 
 
 # ======================================================================
 # Tab 4: 持倉壓力測試與最佳化動態減倉建議
 # ======================================================================
 with tab_stress:
-    st.markdown("#### 🌪️ 黑天鵝持倉壓力測試與「流動性釋放效率最佳化」動態減倉清單")
+    st.markdown("#### 🌪️ 持倉壓力測試（官方保證金雙公式校準＋缺 Beta 區間估算）與動態減倉清單")
     sc1, sc2, sc3, sc4 = st.columns(4)
-    custom_spy = sc1.slider("自訂大盤 (SPY) 閃崩跌幅 (%)", min_value=-60.0, max_value=0.0, value=-20.0, step=1.0)
-    custom_mh = sc2.slider("IB 緊急調升維持保證金倍數", min_value=1.0, max_value=4.0, value=1.50, step=0.10)
+    custom_spy = sc1.slider("自訂大盤 (SPY) 跌幅 (%)", min_value=-60.0, max_value=0.0, value=-20.0, step=1.0)
+    custom_mh = sc2.slider("IB 調升維持保證金倍數", min_value=1.0, max_value=4.0, value=1.50, step=0.10)
     custom_fx_s = sc3.slider("非美抵押貨幣貶值幅度 (%)", min_value=0.0, max_value=40.0, value=8.0, step=1.0)
     pos_scale = sc4.slider(
         "模擬融資擴倉倍數 (What-If 槓桿)",
@@ -752,7 +1062,7 @@ with tab_stress:
         max_value=8.0,
         value=1.0,
         step=0.5,
-        help="1.0x 代表目前真實持倉；若目前帳上現金極多（無融資借款），可拉高至 4x~6x 模擬借入保證金滿倉後的斷頭壓力！",
+        help="1.0x 代表目前實際持倉；若帳上無融資借款，可拉高至 4x~6x 模擬融資滿倉後的保證金壓力。",
     )
 
     tester = PortfolioStressTester(target_min_cushion_pct=15.0)
@@ -764,8 +1074,24 @@ with tab_stress:
         position_scale=pos_scale,
     )
 
+    if stress_rep.data_insufficient:
+        st.warning(
+            f"⚠️ **資料不足，結果僅供參考**：共有 `{len(stress_rep.beta_missing_symbols)}` 檔、占股票持倉市值 `{stress_rep.beta_uncovered_pct:.1f}%` 缺少長期歷史 Beta（超過 20% 門檻）。"
+        )
+
     for note in stress_rep.summary_notes:
         st.info(note)
+
+    def _fmt_cushion_cell(row) -> str:
+        if (
+            row.cushion_pct_neutral is not None
+            and row.cushion_pct_conservative is not None
+            and abs(row.cushion_pct_neutral - row.cushion_pct_conservative) >= 0.05
+        ):
+            lo = min(row.cushion_pct_neutral, row.cushion_pct_conservative)
+            hi = max(row.cushion_pct_neutral, row.cushion_pct_conservative)
+            return f"{lo:.1f}% ~ {hi:.1f}%"
+        return f"{row.projected_cushion_pct:.1f}%"
 
     render_fin_table(
         [
@@ -776,25 +1102,25 @@ with tab_stress:
                 "壓力後淨值 (NLV)": f"${r.projected_nlv:,.0f}",
                 "壓力後維持保證金": f"${r.projected_maint_margin:,.0f}",
                 "壓力後超額流動性": f"${r.projected_excess_liquidity:,.0f}",
-                "壓力後 Cushion": f"{r.projected_cushion_pct:.1f}%",
-                "診斷狀態": r.status_detail or {"PASS": "🟢 安全", "WARNING": "🟡 警戒", "REJECT": "🔴 強平高危"}[r.status.value],
+                "壓力後 Cushion (區間)": _fmt_cushion_cell(r),
+                "診斷狀態": r.status_detail or r.status.value,
             }
             for r in stress_rep.scenarios
         ]
     )
 
     if stress_rep.deleveraging_plan:
-        st.markdown("##### 🛠️ CRO 最佳化動態減倉順序（依保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本排序）")
+        st.markdown("##### 🛠️ 動態減倉建議順序（依保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本排序）")
         render_fin_table(
             [
                 {
                     "減倉優先序": f"#{a.priority_rank}",
                     "標的": a.symbol,
                     "測試持倉數": f"{a.current_qty:g}",
-                    "建議賣出數量": f"{a.suggested_sell_qty:g}",
+                    "建議減倉數量": f"{a.suggested_sell_qty:g}",
                     "減碼市值 (USD)": f"${a.sell_notional_usd:,.0f}",
-                    "立即釋放保證金": f"${a.margin_released_usd:,.0f}",
-                    "壓力下提升超額流動性": f"+${a.excess_liquidity_gained_usd:,.0f}",
+                    "釋放保證金": f"${a.margin_released_usd:,.0f}",
+                    "壓力下提升流動性": f"+${a.excess_liquidity_gained_usd:,.0f}",
                     "效率評分": a.liquidity_release_score,
                     "入選原因": a.reason,
                 }
@@ -802,24 +1128,63 @@ with tab_stress:
             ]
         )
 
+        # 補充 B + 實盤鎖單：二次確認、重新讀取持倉與報價、高價差標的改用限價單防滑價
         if abs(pos_scale - 1.0) < 1e-3:
-            if st.button("⚡ 一鍵執行上述減倉計畫（釋放保證金並將壓力後 Cushion 拉回 15% 安全線）", type="primary"):
-                for act in stress_rep.deleveraging_plan:
-                    side = OrderSide.SELL if act.current_qty > 0 else OrderSide.BUY
-                    broker.execute_order(
-                        OrderProposal(symbol=act.symbol, side=side, quantity=act.suggested_sell_qty, order_type=OrderType.MKT)
-                    )
-                st.success("已完成動態減倉！請查看上方即時回升之超額流動性與 Cushion 表盤。")
-                st.rerun()
+            if summary.real_trading_blocked:
+                st.caption("🔒 真實帳戶已鎖定一鍵減倉送單功能。")
+            else:
+                confirm_delev = st.checkbox(
+                    "⚠️ 我已核對上方減倉標的與股數，確認送出減倉委託（價差偏大標的將自動改用保護性限價單）",
+                    key="confirm_delev_chk",
+                )
+                if st.button(
+                    "⚡ 執行上述減倉計畫（將壓力後 Cushion 拉回自訂 15% 安全線）",
+                    type="primary",
+                    disabled=not confirm_delev,
+                ):
+                    fresh_positions = {p.symbol: p for p in broker.get_positions()}
+                    sent_msgs: List[str] = []
+                    aborted_msgs: List[str] = []
+                    for act in stress_rep.deleveraging_plan:
+                        cur_p = fresh_positions.get(act.symbol)
+                        if cur_p is None or abs(cur_p.quantity) < 1e-6:
+                            aborted_msgs.append(f"{act.symbol}（帳上已無該持倉）")
+                            continue
+                        q_now = broker.get_quote(act.symbol)
+                        ok_ev, ok_sub, blk_r, _ = evaluate_quote_gate(
+                            summary.is_live_ib, summary.is_paper_account, summary.real_trading_blocked, q_now
+                        )
+                        if not ok_ev or not ok_sub:
+                            aborted_msgs.append(f"{act.symbol}（{blk_r}）")
+                            continue
+
+                        side = OrderSide.SELL if cur_p.quantity > 0 else OrderSide.BUY
+                        exec_qty = min(abs(cur_p.quantity), act.suggested_sell_qty)
+                        sp_now = (q_now.spread_bps if q_now and q_now.spread_bps is not None else cur_p.spread_bps)
+                        # 低流動性或價差不明標的改用限價單避免市價單滑價穿倉
+                        if sp_now is None or sp_now > 15.0:
+                            ref_p = (q_now.reference_price if q_now else None) or cur_p.market_price
+                            collar_lmt = round(ref_p * (0.99 if side == OrderSide.SELL else 1.01), 4)
+                            ord_p = OrderProposal(symbol=act.symbol, side=side, quantity=exec_qty, order_type=OrderType.LMT, limit_price=collar_lmt)
+                        else:
+                            ord_p = OrderProposal(symbol=act.symbol, side=side, quantity=exec_qty, order_type=OrderType.MKT)
+                        broker.execute_order(ord_p)
+                        sent_msgs.append(f"{side.value} {exec_qty:g} {act.symbol} ({ord_p.order_type.value})")
+
+                    if sent_msgs:
+                        st.success(f"已送出減倉委託：{'、'.join(sent_msgs)}")
+                    if aborted_msgs:
+                        st.warning(f"部分標的未送出：{'、'.join(aborted_msgs)}")
+                    st.rerun()
         else:
-            st.caption(f"💡 目前為模擬融資擴倉 `{pos_scale:.1f}x` 預演模式；將擴倉倍數調回 `1.0x` 即可對實盤/劇本帳本直接一鍵執行減倉單。")
+            st.caption(f"💡 目前為模擬融資擴倉 `{pos_scale:.1f}x` 預演模式；將擴倉倍數調回 `1.0x` 即可對模擬帳本／Paper 帳戶測試減倉執行。")
 
 
 # ======================================================================
 # Tab 5: 外匯保證金與跨幣別資金水位管理
 # ======================================================================
 with tab_fx:
-    st.markdown("#### 💱 外匯保證金與跨幣別資金水位管理（偵測負美元融資拖累、Haircut 折價與股匯雙殺）")
+    st.markdown("#### 💱 外匯保證金與跨幣別資金水位管理（無匯率或未設定利率時如實顯示，不填寫死預設值）")
     fx_mgr = FxLiquidityManager()
     fx_rep = fx_mgr.analyze(broker)
 
@@ -831,11 +1196,21 @@ with tab_fx:
     st.write("")
 
     fx1, fx2, fx3, fx4 = st.columns(4)
-    fx1.metric("非美正現金抵押總額", f"${fx_rep.total_positive_collateral_usd:,.0f}", f"Haircut 折損 -${fx_rep.total_haircut_loss_usd:,.0f}")
+    hc_delta = (
+        f"Haircut 折損 -${fx_rep.total_haircut_loss_usd:,.0f}"
+        if fx_rep.total_haircut_loss_usd is not None
+        else "Haircut 未設定"
+    )
+    int_delta = (
+        f"年淨利息 ${fx_rep.estimated_annual_net_interest_usd:+,.0f}/年"
+        if fx_rep.estimated_annual_net_interest_usd is not None
+        else "利率未設定"
+    )
+    fx1.metric("非美正現金抵押總額", f"${fx_rep.total_positive_collateral_usd:,.0f}", hc_delta)
     fx2.metric(
         "負美元融資借款 (USD Loan)",
         f"-${fx_rep.negative_usd_loan:,.0f}",
-        f"年淨利息 ${fx_rep.estimated_annual_net_interest_usd:+,.0f}/年",
+        int_delta,
         delta_color="inverse" if fx_rep.negative_usd_loan > 1000 else "normal",
     )
     fx3.metric("外匯保證金部位名目本金", f"${fx_rep.fx_positions_notional_usd:,.0f}", f"FX 槓桿 {fx_rep.fx_effective_leverage:.2f}x")
@@ -846,53 +1221,67 @@ with tab_fx:
         delta_color="normal" if fx_rep.dual_shock_cushion_pct >= 15 else "inverse",
     )
 
-    ccy_col1, ccy_col2 = st.columns([1.65, 1.15])
+    ccy_col1, ccy_col2 = st.columns([1.75, 1.05])
     with ccy_col1:
         render_fin_table(
             [
                 {
                     "幣別": r["currency"],
                     "原幣餘額": f"{float(r['cash_balance']):,.2f}",
-                    "匯率": r["fx_rate_to_usd"],
-                    "等值 USD": f"${float(r['usd_equivalent']):,.0f}",
-                    "有效抵押值": f"${float(r['effective_collateral_usd']):,.0f}",
-                    "折扣": f"{r['haircut_pct']}%",
-                    "預估年息": f"${float(r['annual_interest_usd']):+,.0f}",
+                    "匯率": f"{float(r['fx_rate_to_usd']):.5f}" if r["fx_rate_to_usd"] is not None else "缺匯率",
+                    "等值 USD": f"${float(r['usd_equivalent']):,.0f}" if r["usd_equivalent"] is not None else "缺匯率",
+                    "有效抵押值": (
+                        f"${float(r['effective_collateral_usd']):,.0f}"
+                        if r["effective_collateral_usd"] is not None
+                        else ("缺匯率" if r["fx_rate_to_usd"] is None else "未設定")
+                    ),
+                    "折減率": f"{r['haircut_pct']}%" if r["haircut_pct"] is not None else "未設定",
+                    "預估年息": f"${float(r['annual_interest_usd']):+,.0f}" if r["annual_interest_usd"] is not None else "未設定",
+                    "參數來源": source_label(str(r.get("param_source", "missing"))),
                 }
                 for r in fx_rep.currency_breakdown
             ]
         )
 
     with ccy_col2:
-        fig_ccy = go.Figure(
-            go.Bar(
-                x=[str(r["currency"]) for r in fx_rep.currency_breakdown],
-                y=[float(r["usd_equivalent"]) for r in fx_rep.currency_breakdown],
-                marker_color=[
-                    "#ef4444" if float(r["usd_equivalent"]) < 0 else "#10b981"
-                    for r in fx_rep.currency_breakdown
-                ],
-                text=[f"${float(r['usd_equivalent']):,.0f}" for r in fx_rep.currency_breakdown],
-                textposition="auto",
+        valid_bars = [r for r in fx_rep.currency_breakdown if r["usd_equivalent"] is not None]
+        if valid_bars:
+            fig_ccy = go.Figure(
+                go.Bar(
+                    x=[str(r["currency"]) for r in valid_bars],
+                    y=[float(r["usd_equivalent"]) for r in valid_bars],
+                    marker_color=[
+                        "#ef4444" if float(r["usd_equivalent"]) < 0 else "#10b981"
+                        for r in valid_bars
+                    ],
+                    text=[f"${float(r['usd_equivalent']):,.0f}" for r in valid_bars],
+                    textposition="auto",
+                )
             )
-        )
-        fig_ccy.update_layout(
-            title="各幣別帳面現金餘額分佈 (折合 USD)",
-            height=260,
-            margin=dict(l=20, r=20, t=40, b=20),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(15,23,42,0.5)",
-        )
-        st.plotly_chart(fig_ccy, width="stretch")
+            fig_ccy.update_layout(
+                title="各幣別帳面現金餘額分佈 (折合 USD)",
+                height=260,
+                margin=dict(l=20, r=20, t=40, b=20),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(15,23,42,0.5)",
+            )
+            st.plotly_chart(fig_ccy, width="stretch")
 
         if fx_rep.negative_usd_loan > 500 and fx_rep.total_positive_collateral_usd > 500:
-            if st.button("💱 一鍵執行 IBKR FXCONV 換匯平帳（賣出非美閒置現金補平負美元借款）", type="primary", width="stretch"):
-                rem = min(fx_rep.negative_usd_loan, fx_rep.total_positive_collateral_usd * 0.98)
-                for c in sorted(currencies, key=lambda x: x.usd_equivalent, reverse=True):
-                    if c.currency == "USD" or c.cash_balance <= 0 or rem <= 50:
-                        continue
-                    buy_usd = min(rem, c.usd_equivalent * 0.98)
-                    broker.execute_fx_conversion(c.currency, "USD", round(buy_usd, 2))
-                    rem -= buy_usd
-                st.success("已完成跨幣別 FXCONV 換匯平帳！消除了負美元融資利息並釋放了跨幣別 Haircut 折價。")
-                st.rerun()
+            if summary.real_trading_blocked:
+                st.caption("🔒 真實帳戶已鎖定 FXCONV 換匯下單功能。")
+            else:
+                if st.button("💱 執行 IBKR FXCONV 換匯平帳（賣出非美閒置現金補平負美元借款）", type="primary", width="stretch"):
+                    rem = min(fx_rep.negative_usd_loan, fx_rep.total_positive_collateral_usd * 0.98)
+                    for c in sorted(
+                        [x for x in currencies if x.usd_equivalent is not None],
+                        key=lambda x: x.usd_equivalent or 0.0,
+                        reverse=True,
+                    ):
+                        if c.currency == "USD" or c.cash_balance <= 0 or rem <= 50 or c.usd_equivalent is None:
+                            continue
+                        buy_usd = min(rem, c.usd_equivalent * 0.98)
+                        broker.execute_fx_conversion(c.currency, "USD", round(buy_usd, 2))
+                        rem -= buy_usd
+                    st.success("已完成跨幣別 FXCONV 換匯平帳！")
+                    st.rerun()

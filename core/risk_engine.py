@@ -1,9 +1,10 @@
-"""Module 1: Pre-Trade Risk Gatekeeper (evaluates account liquidity, margin cushion, market liquidity, and ATR stop-loss)."""
+"""Module 1: Pre-Trade Risk Gatekeeper (evaluates quote freshness, account liquidity, margin cushion, market liquidity, and ATR stop-loss)."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
-from typing import List
+from typing import List, Optional, Tuple
 
 from core.broker_base import BrokerAdapter
 from core.ib_mock_adapter import compute_account_summary_from_holdings
@@ -15,12 +16,111 @@ from core.models import (
     OrderSide,
     Position,
     PreTradeCheckResult,
+    Quote,
     RiskVerdict,
 )
 
 
+def evaluate_quote_gate(
+    is_live_ib: bool,
+    is_paper_account: bool,
+    real_trading_blocked: bool,
+    quote: Optional[Quote],
+    now: Optional[datetime] = None,
+    max_age_seconds: float = 60.0,
+) -> Tuple[bool, bool, str, str]:
+    """
+    報價新鮮度與帳戶類型閘門（第 2 項核准規則）：
+    回傳 (can_evaluate, can_submit, block_reason, warning_note)
+
+    1. 模擬帳本 (not is_live_ib)：有報價即可審查與模擬成交，明確標示模擬來源；無報價則無法審查。
+    2. 真實串接 IBKR (is_live_ib)：
+       - 無報價、超過 60 秒未更新、休市時段 (liquidHours=False) 或凍結報價 (Type 2 / 4) -> 一律停用審查與送單 (UNAVAILABLE)。
+       - 實盤帳戶 (非 D 開頭)：必須同時滿足「Type 1 即時報價 + 交易時段內 + 雙邊 Bid/Ask 齊全 + 60 秒內」，
+         且預設鎖定送單按鈕（除非環境變數明確開啟 ALLOW_REAL_TRADING=true）。
+       - 模擬帳戶 (D 開頭 Paper，如 DUR394714)：除 Type 1 即時報價外，允許在開盤時段使用 Type 3 延遲報價試算與測試下單，
+         但強制附加「延遲報價・限模擬帳戶」警示與限價合理性檢查。
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    if not is_live_ib:
+        if quote is None or quote.reference_price is None or quote.reference_price <= 0:
+            return False, False, "無報價資料（表外代號或尚未設定自訂價格）", ""
+        return True, True, "", f"模擬帳本報價（來源：{quote.type_label}）"
+
+    if quote is None or quote.reference_price is None or quote.reference_price <= 0:
+        return False, False, "無 IBKR 報價，無法審查或送單", ""
+
+    age = quote.age_seconds(now_utc)
+    if age > max_age_seconds:
+        return False, False, f"報價已 {age:.0f} 秒未更新（超過 {max_age_seconds:.0f} 秒時效上限）", ""
+
+    if quote.in_trading_hours is False or quote.market_data_type in (2, 4):
+        return False, False, f"目前休市中（{quote.type_label}），風控審查與送單已停用", ""
+
+    if not is_paper_account:
+        # 真實資金帳戶：嚴格四條件同時成立
+        if quote.market_data_type != 1:
+            return False, False, f"真實帳戶必須使用 IBKR 即時報價 (Type 1)，目前為 {quote.type_label}", ""
+        if quote.bid is None or quote.ask is None:
+            return False, False, "真實帳戶缺少雙邊買賣報價 (Bid/Ask)，停用審查與送單", ""
+        if quote.in_trading_hours is not True:
+            return False, False, "無法確認標的處於正常交易時段 (liquidHours)，真實帳戶停用審查與送單", ""
+        if real_trading_blocked:
+            return True, False, "偵測到非 D 開頭之真實帳戶，已自動鎖定送單按鈕（唯讀風控保護）", ""
+        return True, True, "", ""
+
+    # D 開頭 IBKR Paper 模擬帳戶
+    if quote.market_data_type == 1:
+        warn = "即時報價缺少雙邊 Bid/Ask，請留意限價合理性" if (quote.bid is None or quote.ask is None) else ""
+        return True, True, "", warn
+    if quote.market_data_type == 3:
+        return (
+            True,
+            True,
+            "",
+            "⚠️ 延遲報價・限模擬帳戶 (Paper) 試用（真實帳戶一律封鎖延遲報價）",
+        )
+    return False, False, f"無法辨識 IBKR 報價類型 ({quote.market_data_type})，停用審查與送單", ""
+
+
+def check_limit_price_collar(
+    side: OrderSide,
+    limit_price: Optional[float],
+    quote: Optional[Quote],
+    collar_pct: float = 0.01,
+) -> Tuple[bool, str]:
+    """
+    限價合理性防呆檢查（必做）：
+    買單限價高於 Ask（無 Ask 時取參考價）超過 1%，或賣單限價低於 Bid（無 Bid 時取參考價）超過 1% 時，
+    要求操盤手二次勾選確認，防止打錯小數點或偏離盤口立即不利成交。
+    """
+    if limit_price is None or limit_price <= 0 or quote is None:
+        return False, ""
+
+    if side == OrderSide.BUY:
+        bench = quote.ask if (quote.ask is not None and quote.ask > 0) else quote.reference_price
+        if bench and bench > 0 and limit_price > bench * (1.0 + collar_pct):
+            dev_pct = (limit_price / bench - 1.0) * 100.0
+            return (
+                True,
+                f"買進限價 (${limit_price:,.4f}) 高於賣方參考價 (${bench:,.4f}) 達 +{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 防呆上限），請確認是否打錯小數點！",
+            )
+    else:
+        bench = quote.bid if (quote.bid is not None and quote.bid > 0) else quote.reference_price
+        if bench and bench > 0 and limit_price < bench * (1.0 - collar_pct):
+            dev_pct = (1.0 - limit_price / bench) * 100.0
+            return (
+                True,
+                f"賣出限價 (${limit_price:,.4f}) 低於買方參考價 (${bench:,.4f}) 達 -{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 防呆上限），請確認是否打錯小數點！",
+            )
+    return False, ""
+
+
 class PreTradeRiskGatekeeper:
-    """下單前風控守門員：取代追高殺低，以超額流動性、風險係數與停損紀律裁決每一筆委託"""
+    """下單前風控守門員：取代追高殺低，以報價新鮮度、超額流動性、風險係數與停損紀律裁決每一筆委託"""
 
     def __init__(
         self,
@@ -28,18 +128,26 @@ class PreTradeRiskGatekeeper:
         hard_min_cushion_pct: float = 10.0,
         max_single_trade_risk_pct_nlv: float = 2.0,
         max_beta_leverage: float = 2.2,
+        quote_max_age_seconds: float = 60.0,
     ) -> None:
         self.min_safe_cushion_pct = min_safe_cushion_pct
         self.hard_min_cushion_pct = hard_min_cushion_pct
         self.max_single_trade_risk_pct_nlv = max_single_trade_risk_pct_nlv
         self.max_beta_leverage = max_beta_leverage
+        self.quote_max_age_seconds = quote_max_age_seconds
 
     def evaluate(
         self,
         broker: BrokerAdapter,
         market_data: MarketDataProvider,
         proposal: OrderProposal,
+        quote_override: Optional[Quote] = None,
+        now: Optional[datetime] = None,
     ) -> PreTradeCheckResult:
+        now_utc = now or datetime.now(timezone.utc)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+
         pre_summary = broker.get_account_summary()
         positions = broker.get_positions()
         currencies = broker.get_currency_balances()
@@ -48,27 +156,81 @@ class PreTradeRiskGatekeeper:
         proposal.symbol = prof.symbol
         proposal.asset_class = prof.asset_class
 
-        ref_price = proposal.limit_price if (proposal.limit_price and proposal.limit_price > 0) else prof.price
-        signed_qty = proposal.quantity if proposal.side == OrderSide.BUY else -proposal.quantity
+        quote = quote_override if quote_override is not None else broker.get_quote(prof.symbol)
+        quote_age = round(quote.age_seconds(now_utc), 1) if quote is not None else None
+        quote_lbl = quote.type_label if quote is not None else "無報價"
 
+        # 補充 A：若真實帳戶核心官方欄位缺失，立即回傳 UNAVAILABLE 並停用送單
+        if pre_summary.is_live_ib and not pre_summary.official_data_complete:
+            missing_str = ", ".join(pre_summary.missing_official_tags)
+            return self._unavailable_result(
+                proposal=proposal,
+                pre_summary=pre_summary,
+                prof=prof,
+                quote_lbl=quote_lbl,
+                quote_age=quote_age,
+                reason=f"IBKR 官方帳戶核心欄位未完整回傳（缺少：{missing_str}），已停用審查與送單。",
+            )
+
+        can_eval, can_submit, block_reason, quote_warn = evaluate_quote_gate(
+            is_live_ib=pre_summary.is_live_ib,
+            is_paper_account=pre_summary.is_paper_account,
+            real_trading_blocked=pre_summary.real_trading_blocked,
+            quote=quote,
+            now=now_utc,
+            max_age_seconds=self.quote_max_age_seconds,
+        )
+
+        if not can_eval:
+            return self._unavailable_result(
+                proposal=proposal,
+                pre_summary=pre_summary,
+                prof=prof,
+                quote_lbl=quote_lbl,
+                quote_age=quote_age,
+                reason=block_reason,
+            )
+
+        quote_px = quote.reference_price if quote is not None else prof.price
+        ref_price = proposal.limit_price if (proposal.limit_price and proposal.limit_price > 0) else quote_px
+        if ref_price is None or ref_price <= 0:
+            return self._unavailable_result(
+                proposal=proposal,
+                pre_summary=pre_summary,
+                prof=prof,
+                quote_lbl=quote_lbl,
+                quote_age=quote_age,
+                reason="無有效參考價格，無法計算委託金額與保證金變化。",
+            )
+
+        proposal.quote_received_at = quote.received_at if quote is not None else now_utc
+        proposal.quote_source = quote.source if quote is not None else prof.data_sources.get("price", "missing")
+
+        signed_qty = proposal.quantity if proposal.side == OrderSide.BUY else -proposal.quantity
         if prof.asset_class == AssetClass.CASH and prof.symbol.startswith("USD."):
             order_notional_usd = abs(proposal.quantity)
         else:
             order_notional_usd = abs(proposal.quantity * ref_price)
 
-        # 1. 評估標的市場流動性與滑價衝擊 (Market Liquidity & Participation Rate)
-        adv_safe = max(prof.adv_usd, 1.0)
-        adv_participation_pct = (order_notional_usd / adv_safe) * 100.0
-        est_slippage_bps = prof.spread_bps * 0.5 + 35.0 * math.sqrt(order_notional_usd / adv_safe)
+        # 1. 評估標的市場流動性與滑價衝擊（優先使用即時報價 Bid-Ask 價差，缺資料不猜測）
+        live_spread_bps = quote.spread_bps if (quote is not None and quote.spread_bps is not None) else prof.spread_bps
+        spread_src = "ibkr" if (quote is not None and quote.spread_bps is not None and quote.source == "ibkr") else prof.data_sources.get("spread_bps", "missing")
 
-        if adv_participation_pct < 0.2 and prof.spread_bps <= 3.0:
-            liq_grade = "A (深度極佳)"
-        elif adv_participation_pct < 1.0 and prof.spread_bps <= 8.0:
-            liq_grade = "B (流動性良好)"
-        elif adv_participation_pct < 3.0 and prof.spread_bps <= 20.0:
-            liq_grade = "C (流動性偏薄・留意滑價)"
+        adv_participation_pct: Optional[float] = None
+        est_slippage_bps: Optional[float] = None
+        if prof.adv_usd is not None and prof.adv_usd > 0 and live_spread_bps is not None:
+            adv_participation_pct = (order_notional_usd / prof.adv_usd) * 100.0
+            est_slippage_bps = live_spread_bps * 0.5 + 35.0 * math.sqrt(order_notional_usd / prof.adv_usd)
+            if adv_participation_pct < 0.2 and live_spread_bps <= 3.0:
+                liq_grade = "A (深度極佳)"
+            elif adv_participation_pct < 1.0 and live_spread_bps <= 8.0:
+                liq_grade = "B (流動性良好)"
+            elif adv_participation_pct < 3.0 and live_spread_bps <= 20.0:
+                liq_grade = "C (流動性偏薄・留意滑價)"
+            else:
+                liq_grade = "D (流動性枯竭警告・停損易嚴重滑價)"
         else:
-            liq_grade = "D (流動性枯竭警告・停損易嚴重滑價)"
+            liq_grade = "無法評估 (缺成交量或價差)"
 
         # 2. 判斷此委託是否屬於「減倉降險單 (Risk-Reducing Order)」
         existing = next((p for p in positions if p.symbol == prof.symbol), None)
@@ -77,13 +239,13 @@ class PreTradeRiskGatekeeper:
             existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(existing_qty)
         )
 
-        # 3. 模擬下單後持倉與保證金 (優先嘗試呼叫真實 IB whatIfOrder API，否則本地精算)
+        # 3. 模擬下單後持倉與保證金（優先呼叫真實 IB whatIfOrder API，否則本地官方基準＋增減量）
         sim_positions: List[Position] = [p.model_copy(deep=True) for p in positions]
         sim_currencies: List[CurrencyBalance] = [c.model_copy(deep=True) for c in currencies]
 
         usd_ccy = next((c for c in sim_currencies if c.currency == "USD"), None)
         if usd_ccy is None:
-            usd_ccy = CurrencyBalance(currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)
+            usd_ccy = CurrencyBalance(currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, param_source="ibkr")
             sim_currencies.insert(0, usd_ccy)
 
         if prof.asset_class == AssetClass.STK:
@@ -99,13 +261,16 @@ class PreTradeRiskGatekeeper:
                     quantity=signed_qty,
                     avg_cost=ref_price,
                     market_price=ref_price,
-                    beta=prof.beta,
+                    beta=prof.effective_beta_neutral,
+                    beta_source=prof.beta_source,
+                    beta_conservative=prof.beta_conservative,
                     atr_14=prof.atr_14,
                     adv_usd=prof.adv_usd,
-                    spread_bps=prof.spread_bps,
+                    spread_bps=live_spread_bps,
                     init_margin_rate=prof.init_margin_rate,
                     maint_margin_rate=prof.maint_margin_rate,
                     stop_loss_price=proposal.stop_loss_price,
+                    data_sources=dict(prof.data_sources),
                 )
             )
         else:
@@ -126,23 +291,28 @@ class PreTradeRiskGatekeeper:
             currencies=sim_currencies,
         )
 
-        # 若連線至真實 IB TWS，覆寫為官方 whatIfOrder 回傳之精確資產與保證金水位
         live_whatif = broker.what_if_margin_impact(proposal)
         if live_whatif is not None:
             post_elv, post_imr, post_mmr = live_whatif
-            if post_elv > 0:
+            if post_elv > 0 or pre_summary.equity_with_loan <= 0:
                 post_summary.equity_with_loan = round(post_elv, 2)
                 post_summary.net_liquidation = round(post_elv, 2)
             post_summary.init_margin_req = round(post_imr, 2)
             post_summary.maint_margin_req = round(post_mmr, 2)
             post_summary.available_funds = round(post_summary.equity_with_loan - post_imr, 2)
             post_summary.excess_liquidity = round(post_summary.equity_with_loan - post_mmr, 2)
-            post_summary.cushion = round(post_summary.excess_liquidity / max(post_summary.net_liquidation, 1.0), 4)
+            post_summary.cushion = (
+                round(post_summary.excess_liquidity / post_summary.net_liquidation, 4)
+                if post_summary.net_liquidation > 0
+                else -1.0
+            )
             post_summary.effective_margin_ratio_pct = round(
-                (post_summary.net_liquidation / post_mmr * 100.0) if post_mmr > 0 else 999.0, 2
+                (post_summary.equity_with_loan / post_mmr * 100.0)
+                if (post_mmr > 0 and post_summary.equity_with_loan > 0)
+                else (0.0 if post_mmr > 0 else 999.0),
+                2,
             )
         elif pre_summary.is_live_ib:
-            # 美股休市期間若 TWS whatIfOrder 未回傳預估值，以實際帳戶基準加計本次委託保證金增減量，確保前後基準完全一致
             base_est_imr = sum(p.init_margin_req_usd for p in positions)
             base_est_mmr = sum(p.maint_margin_req_usd for p in positions)
             imr_delta = post_summary.init_margin_req - base_est_imr
@@ -155,42 +325,59 @@ class PreTradeRiskGatekeeper:
             post_summary.maint_margin_req = round(post_mmr, 2)
             post_summary.available_funds = round(pre_summary.equity_with_loan - post_imr, 2)
             post_summary.excess_liquidity = round(pre_summary.equity_with_loan - post_mmr, 2)
-            post_summary.cushion = round(post_summary.excess_liquidity / max(pre_summary.net_liquidation, 1.0), 4)
+            post_summary.cushion = (
+                round(post_summary.excess_liquidity / pre_summary.net_liquidation, 4)
+                if pre_summary.net_liquidation > 0
+                else -1.0
+            )
             post_summary.effective_margin_ratio_pct = round(
-                (pre_summary.net_liquidation / post_mmr * 100.0) if post_mmr > 0 else 999.0, 2
+                (pre_summary.equity_with_loan / post_mmr * 100.0)
+                if (post_mmr > 0 and pre_summary.equity_with_loan > 0)
+                else (0.0 if post_mmr > 0 else 999.0),
+                2,
             )
 
-        # 4. 計算 ATR 動態停損價與單筆最大折損率 (Risk per Trade)
+        # 4. 計算 ATR 動態停損價與單筆折損率（第 3 項：缺 ATR 時不編造停損價與安全股數）
         atr_mult = 2.0
-        if proposal.side == OrderSide.BUY:
-            default_stop = max(0.01, ref_price - atr_mult * prof.atr_14)
-        else:
-            default_stop = ref_price + atr_mult * prof.atr_14
+        default_stop: Optional[float] = None
+        if prof.atr_14 is not None and prof.atr_14 > 0:
+            if proposal.side == OrderSide.BUY:
+                default_stop = max(0.01, ref_price - atr_mult * prof.atr_14)
+            else:
+                default_stop = ref_price + atr_mult * prof.atr_14
 
-        effective_stop = proposal.stop_loss_price if (proposal.stop_loss_price and proposal.stop_loss_price > 0) else default_stop
-        stop_dist = abs(ref_price - effective_stop)
+        effective_stop: Optional[float] = (
+            proposal.stop_loss_price
+            if (proposal.stop_loss_price and proposal.stop_loss_price > 0)
+            else default_stop
+        )
 
-        if prof.asset_class == AssetClass.CASH and prof.symbol.startswith("USD."):
-            stop_loss_risk_usd = proposal.quantity * (stop_dist / max(ref_price, 1e-6))
-        else:
-            stop_loss_risk_usd = proposal.quantity * stop_dist
+        stop_dist: Optional[float] = None
+        stop_loss_risk_usd: Optional[float] = None
+        stop_loss_risk_pct_nlv: Optional[float] = None
 
-        # 加計預估滑價成本
-        slippage_cost_usd = order_notional_usd * (est_slippage_bps / 10_000.0)
-        if not is_reducing_position:
-            stop_loss_risk_usd += slippage_cost_usd
-        else:
+        if is_reducing_position:
             stop_loss_risk_usd = 0.0
+            stop_loss_risk_pct_nlv = 0.0
+        elif effective_stop is not None:
+            stop_dist = abs(ref_price - effective_stop)
+            if prof.asset_class == AssetClass.CASH and prof.symbol.startswith("USD."):
+                raw_risk = proposal.quantity * (stop_dist / max(ref_price, 1e-6))
+            else:
+                raw_risk = proposal.quantity * stop_dist
+            slippage_cost_usd = order_notional_usd * ((est_slippage_bps or 0.0) / 10_000.0)
+            stop_loss_risk_usd = raw_risk + slippage_cost_usd
+            if pre_summary.net_liquidation > 0:
+                stop_loss_risk_pct_nlv = (stop_loss_risk_usd / pre_summary.net_liquidation) * 100.0
+            else:
+                stop_loss_risk_pct_nlv = 100.0
 
-        nlv_safe = max(pre_summary.net_liquidation, 1.0)
-        stop_loss_risk_pct_nlv = (stop_loss_risk_usd / nlv_safe) * 100.0
-
-        # 5. 反推安全最大數量 (Max Safe Quantity)
+        # 5. 反推安全最大數量（缺 ATR 且未自填停損時回傳 None，不捏造數字）
         max_safe_qty = self._compute_max_safe_quantity(
             pre_summary=pre_summary,
             prof=prof,
             ref_price=ref_price,
-            stop_dist=max(stop_dist, 0.5 * prof.atr_14),
+            stop_dist=(max(stop_dist, 0.5 * prof.atr_14) if (stop_dist is not None and prof.atr_14 is not None) else stop_dist),
             is_reducing=is_reducing_position,
             requested_qty=proposal.quantity,
         )
@@ -199,6 +386,15 @@ class PreTradeRiskGatekeeper:
         reasons: List[str] = []
         recs: List[str] = []
         verdict = RiskVerdict.PASS
+
+        if quote_warn:
+            reasons.append(quote_warn)
+
+        collar_hit, collar_msg = check_limit_price_collar(proposal.side, proposal.limit_price, quote)
+        if collar_hit:
+            if verdict == RiskVerdict.PASS:
+                verdict = RiskVerdict.WARNING
+            reasons.append(f"【限價偏離盤口警示】{collar_msg}")
 
         pre_cushion_pct = pre_summary.cushion * 100.0
         post_cushion_pct = post_summary.cushion * 100.0
@@ -210,43 +406,55 @@ class PreTradeRiskGatekeeper:
             )
             if liq_grade.startswith("D"):
                 verdict = RiskVerdict.WARNING
-                reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct:.2f}%），建議使用限價單分批減倉避免滑價。")
-            title = "核准放行（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "核准但留意盤口滑價"
+                reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），建議使用限價單分批減倉避免滑價。")
+            title = "核准放行（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "核准但留意盤口滑價或限價偏離"
         else:
-            # 開新倉或加碼單：嚴格檢查 IB 強平緩衝、可用資金、風險係數槓桿、市場流動性與停損紀律
-            if post_summary.available_funds < 0 or post_summary.excess_liquidity <= 0:
+            if post_summary.net_liquidation <= 0 or post_summary.available_funds < 0 or post_summary.excess_liquidity <= 0:
                 verdict = RiskVerdict.REJECT
                 reasons.append(
                     f"【保證金不足】下單後可用資金為 ${post_summary.available_funds:,.0f}，"
-                    f"超額流動性為 ${post_summary.excess_liquidity:,.0f}，IB 系統將直接拒單或立即強制平倉！"
+                    f"超額流動性為 ${post_summary.excess_liquidity:,.0f}，IBKR 在超額流動性低於零時將拒單或啟動即時自動平倉！"
                 )
             elif post_cushion_pct < self.hard_min_cushion_pct:
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【觸及強平紅線】成交後 IB Cushion 僅剩 {post_cushion_pct:.1f}%（低於 {self.hard_min_cushion_pct:.0f}% 生死線），"
-                    f"大盤只要回檔 {post_summary.distance_to_liquidation_pct:.1f}% 即觸發無寬限期強制砍倉！"
+                    f"【觸及本專案紅線門檻】成交後 Cushion 僅剩 {post_cushion_pct:.1f}%（低於本專案自訂紅線 {self.hard_min_cushion_pct:.0f}%，且已達 IBKR 10% 系統提醒區間），"
+                    f"大盤若回檔 {post_summary.distance_to_liquidation_pct:.1f}% 即可能觸發自動平倉！"
                 )
             elif post_cushion_pct < self.min_safe_cushion_pct:
                 verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【流動性緩衝偏低】成交後 Cushion 將降至 {post_cushion_pct:.1f}%（低於建議安全水位 {self.min_safe_cushion_pct:.0f}%）。"
+                    f"【流動性緩衝偏低】成交後 Cushion 將降至 {post_cushion_pct:.1f}%（低於本專案自訂安全門檻 {self.min_safe_cushion_pct:.0f}%）。"
                 )
 
-            if post_summary.beta_weighted_leverage > self.max_beta_leverage:
+            # 第 3 項：缺 Beta / ATR / ADV 時明確標示「無法評估」，最終結論最多 WARNING，不可為 PASS
+            if prof.asset_class == AssetClass.STK and prof.beta_source == "missing":
+                if verdict == RiskVerdict.PASS:
+                    verdict = RiskVerdict.WARNING
+                cons_b = prof.beta_conservative or market_data.default_conservative_beta
+                reasons.append(
+                    f"【Beta 無法評估】標的缺少長期歷史 Beta（{prof.beta_note}）；距離強平跌幅已改採保守值 {cons_b:.2f} 估算。"
+                )
+            elif post_summary.beta_weighted_leverage > self.max_beta_leverage:
                 if verdict != RiskVerdict.REJECT and post_summary.beta_weighted_leverage > self.max_beta_leverage * 1.25:
                     verdict = RiskVerdict.REJECT
                 elif verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【風險係數槓桿過高】標的 Beta 高達 {prof.beta:.2f}，成交後組合 Beta 加權槓桿升至 "
-                    f"{post_summary.beta_weighted_leverage:.2f}x（超過上限 {self.max_beta_leverage:.1f}x），切勿因短線漲跌動能盲目重倉！"
+                    f"【風險係數槓桿過高】標的 Beta 為 {(prof.beta or 0.0):.2f}，成交後已涵蓋部位之 Beta 加權槓桿升至 "
+                    f"{post_summary.beta_weighted_leverage:.2f}x（超過自訂上限 {self.max_beta_leverage:.1f}x），切勿因短線漲跌動能盲目重倉！"
                 )
 
-            if stop_loss_risk_pct_nlv > self.max_single_trade_risk_pct_nlv * 1.75:
+            if stop_loss_risk_pct_nlv is None:
+                if verdict == RiskVerdict.PASS:
+                    verdict = RiskVerdict.WARNING
+                reasons.append("【停損風險無法評估】標的缺少 ATR(14) 資料且未手動填寫停損價，無法計算單筆折損率與最大安全股數。")
+                recs.append("請手動輸入保護性停損價，或在左側『自訂參數』設定 ATR(14)。")
+            elif stop_loss_risk_pct_nlv > self.max_single_trade_risk_pct_nlv * 1.75:
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【單筆停損折損過大】若觸發停損（${effective_stop:,.2f}），單筆損失達 ${stop_loss_risk_usd:,.0f} "
-                    f"（佔帳戶淨值 {stop_loss_risk_pct_nlv:.2f}%，遠超 {self.max_single_trade_risk_pct_nlv:.1f}% 風控上限）。"
+                    f"【單筆停損折損過大】若觸發停損（${effective_stop or 0:,.2f}），單筆損失達 ${stop_loss_risk_usd or 0:,.0f} "
+                    f"（佔帳戶淨值 {stop_loss_risk_pct_nlv:.2f}%，超過 {self.max_single_trade_risk_pct_nlv:.1f}% 自訂上限）。"
                 )
             elif stop_loss_risk_pct_nlv > self.max_single_trade_risk_pct_nlv:
                 if verdict == RiskVerdict.PASS:
@@ -259,27 +467,32 @@ class PreTradeRiskGatekeeper:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append("【未附帶停損保護單】開倉未設定硬性停損價，違反實務操盤風控紀律。")
-                recs.append(f"請務必掛設保護性停損單（依 2 倍 ATR 波幅建議停損價為 ${default_stop:,.2f}）。")
-            elif stop_dist < 0.5 * prof.atr_14:
+                if default_stop is not None:
+                    recs.append(f"請務必掛設保護性停損單（依 2 倍 ATR 波幅建議停損價為 ${default_stop:,.2f}）。")
+            elif prof.atr_14 is not None and stop_dist is not None and stop_dist < 0.5 * prof.atr_14:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【停損距離過窄】設定停損距離 (${stop_dist:,.2f}) 小於 0.5 倍日均波幅 ATR (${prof.atr_14:,.2f})，極易被盤中正常雜訊洗出場。"
+                    f"【停損距離過窄】設定停損距離 (${stop_dist:,.2f}) 小於 0.5 倍日均波幅 ATR (${prof.atr_14:,.2f})，易被盤中波動洗出場。"
                 )
 
-            if liq_grade.startswith("D"):
+            if liq_grade.startswith("無法評估"):
+                if verdict == RiskVerdict.PASS:
+                    verdict = RiskVerdict.WARNING
+                reasons.append("【市場流動性無法評估】缺少 20 日均成交額或買賣價差資料，請改用限價單並控制委託規模。")
+            elif liq_grade.startswith("D"):
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【標的流動性陷阱】委託金額佔該股 20 日均量達 {adv_participation_pct:.2f}% 且買賣價差達 {prof.spread_bps:.1f} bps，"
-                    f"急跌停損時將面臨嚴重流動性枯竭與滑價（預估滑價 {est_slippage_bps:.1f} bps）。"
+                    f"【標的流動性陷阱】委託金額佔該股 20 日均量達 {adv_participation_pct or 0:.2f}% 且買賣價差達 {live_spread_bps or 0:.1f} bps，"
+                    f"急跌停損時將面臨嚴重流動性枯竭與滑價（預估滑價 {est_slippage_bps or 0:.1f} bps）。"
                 )
             elif liq_grade.startswith("C") and verdict == RiskVerdict.PASS:
                 verdict = RiskVerdict.WARNING
-                reasons.append(f"【市場流動性偏薄】預估單邊衝擊滑價約 {est_slippage_bps:.1f} bps，請改用限價單分批進場。")
+                reasons.append(f"【市場流動性偏薄】預估單邊衝擊滑價約 {est_slippage_bps or 0:.1f} bps，請改用限價單分批進場。")
 
-            if max_safe_qty < proposal.quantity:
+            if max_safe_qty is not None and max_safe_qty < proposal.quantity:
                 recs.append(
-                    f"建議將委託數量由 {proposal.quantity:,.0f} 下調至安全上限 **{max_safe_qty:,.0f}**（同時滿足 Cushion >= {self.min_safe_cushion_pct:.0f}% 與單筆風險 <= {self.max_single_trade_risk_pct_nlv:.1f}% NLV）。"
+                    f"建議將委託數量由 {proposal.quantity:,.0f} 下調至安全上限 **{max_safe_qty:,.0f}**（滿足自訂 Cushion >= {self.min_safe_cushion_pct:.0f}% 與單筆風險 <= {self.max_single_trade_risk_pct_nlv:.1f}% NLV）。"
                 )
             elif verdict == RiskVerdict.PASS:
                 reasons.append(
@@ -290,9 +503,18 @@ class PreTradeRiskGatekeeper:
             if verdict == RiskVerdict.PASS:
                 title = "綠燈放行（符合帳戶流動性與風險預算）"
             elif verdict == RiskVerdict.WARNING:
-                title = "黃燈警戒（建議縮減部位或補齊 ATR 停損單）"
+                title = "黃燈警戒（建議縮減部位、補齊停損或留意缺漏指標）"
             else:
                 title = "紅燈攔截（嚴重威脅超額流動性或違反風控上限）"
+
+        if verdict == RiskVerdict.REJECT:
+            can_submit = False
+            if not block_reason:
+                block_reason = "未通過風控守門員審查（紅燈攔截）"
+
+        sources_out = dict(prof.data_sources)
+        sources_out["price"] = proposal.quote_source or sources_out.get("price", "missing")
+        sources_out["spread_bps"] = spread_src
 
         return PreTradeCheckResult(
             proposal=proposal,
@@ -300,11 +522,17 @@ class PreTradeRiskGatekeeper:
             verdict_title=title,
             reference_price=round(ref_price, 4),
             order_notional_usd=round(order_notional_usd, 2),
+            quote_label=quote_lbl,
+            quote_age_seconds=quote_age,
+            quote_warning=quote_warn,
+            submit_allowed=can_submit,
+            submit_block_reason=block_reason,
+            data_sources=sources_out,
             symbol_beta=prof.beta,
             symbol_atr_14=prof.atr_14,
-            symbol_atr_pct=round((prof.atr_14 / max(ref_price, 1e-6)) * 100.0, 2),
-            adv_participation_pct=round(adv_participation_pct, 4),
-            estimated_slippage_bps=round(est_slippage_bps, 2),
+            symbol_atr_pct=round((prof.atr_14 / max(ref_price, 1e-6)) * 100.0, 2) if prof.atr_14 is not None else None,
+            adv_participation_pct=round(adv_participation_pct, 4) if adv_participation_pct is not None else None,
+            estimated_slippage_bps=round(est_slippage_bps, 2) if est_slippage_bps is not None else None,
             market_liquidity_grade=liq_grade,
             pre_excess_liquidity=pre_summary.excess_liquidity,
             post_excess_liquidity=post_summary.excess_liquidity,
@@ -319,12 +547,61 @@ class PreTradeRiskGatekeeper:
             pre_beta_leverage=pre_summary.beta_weighted_leverage,
             post_beta_leverage=post_summary.beta_weighted_leverage,
             post_distance_to_liq_pct=post_summary.distance_to_liquidation_pct,
-            suggested_stop_loss=round(default_stop, 4),
-            stop_loss_risk_usd=round(stop_loss_risk_usd, 2),
-            stop_loss_risk_pct_nlv=round(stop_loss_risk_pct_nlv, 2),
+            suggested_stop_loss=round(default_stop, 4) if default_stop is not None else None,
+            stop_loss_risk_usd=round(stop_loss_risk_usd, 2) if stop_loss_risk_usd is not None else None,
+            stop_loss_risk_pct_nlv=round(stop_loss_risk_pct_nlv, 2) if stop_loss_risk_pct_nlv is not None else None,
             max_safe_quantity=max_safe_qty,
             reasons=reasons,
             recommendations=recs,
+        )
+
+    def _unavailable_result(
+        self,
+        proposal: OrderProposal,
+        pre_summary,
+        prof,
+        quote_lbl: str,
+        quote_age: Optional[float],
+        reason: str,
+    ) -> PreTradeCheckResult:
+        pre_cushion_pct = pre_summary.cushion * 100.0
+        return PreTradeCheckResult(
+            proposal=proposal,
+            verdict=RiskVerdict.UNAVAILABLE,
+            verdict_title="灰燈停用（資料不足或報價無效，無法審查）",
+            reference_price=None,
+            order_notional_usd=0.0,
+            quote_label=quote_lbl,
+            quote_age_seconds=quote_age,
+            quote_warning="",
+            submit_allowed=False,
+            submit_block_reason=reason,
+            data_sources=dict(prof.data_sources),
+            symbol_beta=prof.beta,
+            symbol_atr_14=prof.atr_14,
+            symbol_atr_pct=None,
+            adv_participation_pct=None,
+            estimated_slippage_bps=None,
+            market_liquidity_grade="無法評估",
+            pre_excess_liquidity=pre_summary.excess_liquidity,
+            post_excess_liquidity=pre_summary.excess_liquidity,
+            pre_available_funds=pre_summary.available_funds,
+            post_available_funds=pre_summary.available_funds,
+            pre_cushion_pct=round(pre_cushion_pct, 2),
+            post_cushion_pct=round(pre_cushion_pct, 2),
+            pre_effective_margin_pct=pre_summary.effective_margin_ratio_pct,
+            post_effective_margin_pct=pre_summary.effective_margin_ratio_pct,
+            pre_gross_leverage=pre_summary.gross_leverage,
+            post_gross_leverage=pre_summary.gross_leverage,
+            pre_beta_leverage=pre_summary.beta_weighted_leverage,
+            post_beta_leverage=pre_summary.beta_weighted_leverage,
+            post_distance_to_liq_pct=pre_summary.distance_to_liquidation_pct,
+            suggested_stop_loss=None,
+            stop_loss_risk_usd=None,
+            stop_loss_risk_pct_nlv=None,
+            max_safe_quantity=None,
+            reasons=[reason],
+            recommendations=["請確認標的處於開盤交易時段、報價在 60 秒時效內，或切換至模擬／自訂參數模式。"],
         )
 
     def _compute_max_safe_quantity(
@@ -332,27 +609,26 @@ class PreTradeRiskGatekeeper:
         pre_summary,
         prof,
         ref_price: float,
-        stop_dist: float,
+        stop_dist: Optional[float],
         is_reducing: bool,
         requested_qty: float,
-    ) -> float:
+    ) -> Optional[float]:
         if is_reducing:
             return requested_qty
+        if stop_dist is None or stop_dist <= 0 or pre_summary.net_liquidation <= 0:
+            return None
 
         unit_notional = 1.0 if (prof.asset_class == AssetClass.CASH and prof.symbol.startswith("USD.")) else ref_price
         if unit_notional <= 0:
             return 0.0
 
-        # 條件 1：Cushion >= min_safe_cushion_pct
         target_min_excess = pre_summary.net_liquidation * (self.min_safe_cushion_pct / 100.0)
         spare_excess_liq = max(0.0, pre_summary.excess_liquidity - target_min_excess)
         qty_by_cushion = spare_excess_liq / max(unit_notional * prof.maint_margin_rate, 1e-6)
 
-        # 條件 2：Available Funds >= 0
         spare_avail = max(0.0, pre_summary.available_funds)
         qty_by_init_margin = spare_avail / max(unit_notional * prof.init_margin_rate, 1e-6)
 
-        # 條件 3：單筆停損折損 <= max_single_trade_risk_pct_nlv
         max_risk_dollars = pre_summary.net_liquidation * (self.max_single_trade_risk_pct_nlv / 100.0)
         if prof.asset_class == AssetClass.CASH and prof.symbol.startswith("USD."):
             unit_risk = stop_dist / max(ref_price, 1e-6)
@@ -360,10 +636,11 @@ class PreTradeRiskGatekeeper:
             unit_risk = stop_dist
         qty_by_risk_budget = max_risk_dollars / max(unit_risk, 1e-6)
 
-        # 條件 4：市場流動性上限 (不超過 2% ADV)
-        qty_by_adv = (prof.adv_usd * 0.02) / unit_notional
+        caps = [qty_by_cushion, qty_by_init_margin, qty_by_risk_budget]
+        if prof.adv_usd is not None and prof.adv_usd > 0:
+            caps.append((prof.adv_usd * 0.02) / unit_notional)
 
-        raw_max = max(0.0, min(qty_by_cushion, qty_by_init_margin, qty_by_risk_budget, qty_by_adv))
+        raw_max = max(0.0, min(caps))
         if prof.asset_class == AssetClass.CASH:
             return float(math.floor(raw_max / 1000.0) * 1000.0)
         return float(math.floor(raw_max))

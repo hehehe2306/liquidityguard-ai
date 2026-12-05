@@ -25,17 +25,30 @@ DEFAULT_STRESS_MATRIX: List[Tuple[str, float, float, float]] = [
     ("5. 史詩級金融海嘯 (SPY -40% / 保證金 x2.50 / 匯率 -15%)", -40.0, 2.50, 15.0),
 ]
 
+_VERDICT_SEVERITY = {
+    RiskVerdict.PASS: 0,
+    RiskVerdict.WARNING: 1,
+    RiskVerdict.UNAVAILABLE: 2,
+    RiskVerdict.REJECT: 3,
+}
+
 
 class PortfolioStressTester:
     """
     持倉壓力測試與最佳化減倉建議引擎：
-    模擬『大盤下跌 (依各股 Beta 放大) + VIX 飆升導致 IB 臨時調高維持保證金率 + 非美抵押貨幣貶值 + 模擬融資擴倉倍數』，
-    同時評估「IB 強制斷頭風險 (Excess Liquidity <= 0)」與「帳戶總淨值回撤幅度 (NLV Drawdown)」，
-    並依「流動性釋放效率分數」產出最佳減倉排序。
+    - 第 4 項修正：壓力後維持保證金同時計算「加法基準（官方值 + 估計變化量）」與「比例基準（官方值 × 估計比例）」，取較大者，
+      並將同一校正係數套用至減倉清單，確保跌 0%、倍數 1 時精確等於 IBKR 官方值，且保證金調升時不低估集中度加收。
+    - 第 3 項修正：遇缺歷史 Beta 之股票持倉時，分別以中性值 (Beta=1.0) 與保守上界 (波動度比 σ_i/σ_SPY 或自訂保守假設) 跑兩次給出區間，
+      紅黃綠判定與減倉清單一律取較差結果；若未涵蓋市值占比 > 20%，明確標示「資料不足，結果僅供參考」。
     """
 
-    def __init__(self, target_min_cushion_pct: float = 15.0) -> None:
+    def __init__(
+        self,
+        target_min_cushion_pct: float = 15.0,
+        max_uncovered_beta_pct: float = 20.0,
+    ) -> None:
         self.target_min_cushion_pct = target_min_cushion_pct
+        self.max_uncovered_beta_pct = max_uncovered_beta_pct
 
     def run_stress_test(
         self,
@@ -56,6 +69,17 @@ class PortfolioStressTester:
             cp.quantity = cp.quantity * scale
             positions.append(cp)
 
+        stk_positions = [p for p in positions if p.asset_class == AssetClass.STK]
+        total_stk_notional = sum(p.abs_notional_usd for p in stk_positions)
+        uncovered_stk = [p for p in stk_positions if not p.has_beta]
+        missing_syms = [p.symbol for p in uncovered_stk]
+        uncovered_pct = (
+            (sum(p.abs_notional_usd for p in uncovered_stk) / total_stk_notional * 100.0)
+            if total_stk_notional > 0
+            else 0.0
+        )
+        data_insufficient = uncovered_pct > self.max_uncovered_beta_pct
+
         matrix = list(DEFAULT_STRESS_MATRIX)
         if custom_spy_shock_pct is not None:
             mh = custom_margin_hike_mult if custom_margin_hike_mult is not None else 1.30
@@ -72,34 +96,76 @@ class PortfolioStressTester:
 
         rows: List[StressScenarioRow] = []
         for label, spy_pct, margin_mult, fx_app_pct in matrix:
-            row = self._eval_single_scenario(summary, positions, currencies, label, spy_pct, margin_mult, fx_app_pct)
+            row = self._eval_scenario_with_interval(
+                summary=summary,
+                positions=positions,
+                currencies=currencies,
+                label=label,
+                spy_shock_pct=spy_pct,
+                margin_mult=margin_mult,
+                fx_usd_appreciation_pct=fx_app_pct,
+                scale=scale,
+                has_missing_beta=bool(missing_syms),
+            )
             rows.append(row)
 
         target_row = rows[-1] if custom_spy_shock_pct is not None else rows[2]
 
-        target_min_excess = max(target_row.projected_nlv, 1.0) * (self.target_min_cushion_pct / 100.0)
+        target_min_excess = (
+            target_row.projected_nlv * (self.target_min_cushion_pct / 100.0)
+            if target_row.projected_nlv > 0
+            else 0.0
+        )
         shortfall = max(0.0, target_min_excess - target_row.projected_excess_liquidity)
 
         plan, post_excess, post_cushion = self._build_deleveraging_plan(
+            summary=summary,
             positions=positions,
             target_row=target_row,
             shortfall_usd=shortfall,
+            scale=scale,
         )
 
         notes: List[str] = []
-        eff_gross_lev = (sum(p.abs_notional_usd for p in positions) / max(summary.net_liquidation, 1.0))
+        if data_insufficient:
+            notes.append(
+                f"⚠️ **【資料不足，結果僅供參考】** 目前有 **{len(missing_syms)} 檔（{', '.join(missing_syms)}）、占股票市值 {uncovered_pct:.1f}%** "
+                f"缺少長期歷史 Beta（超過 {self.max_uncovered_beta_pct:.0f}% 門檻）。系統已改用「中性值 1.0 vs. 保守上界」區間估算並取較差結果。"
+            )
+        elif missing_syms:
+            notes.append(
+                f"ℹ️ 持倉中有 **{len(missing_syms)} 檔（{', '.join(missing_syms)}，占股票市值 {uncovered_pct:.1f}%）** 缺長期歷史 Beta，"
+                f"表格緩衝率以區間呈現，燈號與減倉清單依保守上界（較差者）判定。"
+            )
 
-        liquidated_rows = [r for r in rows if r.projected_excess_liquidity <= 0]
+        if summary.maint_margin_gap is not None and abs(summary.maint_margin_gap) > 10.0:
+            gap_pct = (
+                (summary.maint_margin_gap / summary.est_maint_margin_sum * 100.0)
+                if (summary.est_maint_margin_sum and summary.est_maint_margin_sum > 0)
+                else 0.0
+            )
+            notes.append(
+                f"📌 **官方 vs. 假設保證金校準**：IBKR 官方維持保證金 `${summary.maint_margin_req:,.0f}` vs. 單檔假設比率加總 `${summary.est_maint_margin_sum or 0:,.0f}` "
+                f"（差距 `${summary.maint_margin_gap:+,.0f}` / `{gap_pct:+.1f}%`）。壓力測試取「加法基準」與「比例基準」較大者，不反推竄改單檔比率。"
+            )
+
+        eff_gross_lev = (
+            sum(p.abs_notional_usd for p in positions) / summary.net_liquidation
+            if summary.net_liquidation > 0
+            else 99.9
+        )
+
+        liquidated_rows = [r for r in rows if r.projected_excess_liquidity <= 0 or r.projected_nlv <= 0]
         if liquidated_rows:
             first_liq = liquidated_rows[0]
             notes.append(
-                f"🚨 **【強制斷頭警報】** 在「{first_liq.scenario_label}」情境下，超額流動性跌破零（**${first_liq.projected_excess_liquidity:,.0f}**），"
-                f"將立即觸發 IBKR 盤中演算法無寬限期市價砍倉！"
+                f"🚨 **【強制減倉警報】** 在「{first_liq.scenario_label}」情境下，超額流動性跌破零（**${first_liq.projected_excess_liquidity:,.0f}**），"
+                f"IBKR 在超額流動性低於零時會啟動盤中即時自動平倉（不提供傳統數日追繳寬限期）！"
             )
         elif eff_gross_lev <= 1.0:
             notes.append(
-                f"💡 **【為何不會觸發 IB 強制斷頭？】** 目前測試倉位總槓桿僅 **{eff_gross_lev:.2f}x（<= 1.0x，屬純現股無融資借款、帳上保有充裕正現金）**；"
-                f"即使股市暴跌或保證金率調到 100%，最多僅造成**帳面淨值回撤**而不會欠券商錢！👉 **想在目前帳號測試斷頭與自動減倉清單，請將上方第 4 個滑桿『模擬融資擴倉倍數』拉至 `4.0x` 以上，或於左側切換『劇本 B（高槓桿帳戶）』！**"
+                f"💡 **【為何不會觸發 IB 強制平倉？】** 目前測試倉位總槓桿僅 **{eff_gross_lev:.2f}x（<= 1.0x，屬現股無融資借款、帳上保有正現金）**；"
+                f"即使股市大跌最多僅造成**帳面淨值回撤**。👉 **想測試融資滿倉斷頭與自動減倉清單，請將上方第 4 個滑桿『模擬融資擴倉倍數』拉至 `4.0x` 以上，或切換『劇本 B（高槓桿帳戶）』！**"
             )
         else:
             notes.append(
@@ -109,15 +175,19 @@ class PortfolioStressTester:
         if shortfall > 0 and plan:
             total_sell = sum(a.sell_notional_usd for a in plan)
             notes.append(
-                f"🛠️ 針對「{target_row.scenario_label}」，距離 {self.target_min_cushion_pct:.0f}% 安全緩衝之流動性缺口為 **${shortfall:,.0f}**。"
+                f"🛠️ 針對「{target_row.scenario_label}」，距離自訂安全緩衝線 {self.target_min_cushion_pct:.0f}% 之流動性缺口為 **${shortfall:,.0f}**。"
                 f"系統已依【保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本】排出最佳減倉清單（合計減碼 ${total_sell:,.0f}），"
                 f"執行後壓力下 Cushion 將拉回 **{post_cushion:.1f}%**。"
             )
         else:
-            nlv_dd_pct = abs(min(0.0, target_row.projected_nlv - summary.net_liquidation)) / max(summary.net_liquidation, 1.0) * 100.0
+            nlv_dd_pct = (
+                abs(min(0.0, target_row.projected_nlv - summary.net_liquidation)) / summary.net_liquidation * 100.0
+                if summary.net_liquidation > 0
+                else 100.0
+            )
             notes.append(
                 f"在「{target_row.scenario_label}」下，預測淨值回撤幅度為 **-{nlv_dd_pct:.1f}%**，壓力後 Cushion 為 **{target_row.projected_cushion_pct:.1f}%** "
-                f"（高於強平警戒線 {self.target_min_cushion_pct:.0f}%，無強制斷頭缺口）。"
+                f"（高於本專案自訂警戒線 {self.target_min_cushion_pct:.0f}%，無強制減倉缺口）。"
             )
 
         return StressTestReport(
@@ -129,7 +199,62 @@ class PortfolioStressTester:
             post_plan_excess_liquidity=round(post_excess, 2),
             post_plan_cushion_pct=round(post_cushion, 2),
             summary_notes=notes,
+            beta_missing_symbols=missing_syms,
+            beta_uncovered_pct=round(uncovered_pct, 1),
+            data_insufficient=data_insufficient,
         )
+
+    def _eval_scenario_with_interval(
+        self,
+        summary,
+        positions: List[Position],
+        currencies,
+        label: str,
+        spy_shock_pct: float,
+        margin_mult: float,
+        fx_usd_appreciation_pct: float,
+        scale: float,
+        has_missing_beta: bool,
+    ) -> StressScenarioRow:
+        row_neutral = self._eval_single_scenario(
+            summary=summary,
+            positions=positions,
+            currencies=currencies,
+            label=label,
+            spy_shock_pct=spy_shock_pct,
+            margin_mult=margin_mult,
+            fx_usd_appreciation_pct=fx_usd_appreciation_pct,
+            scale=scale,
+            conservative_beta=False,
+        )
+        if not has_missing_beta:
+            row_neutral.cushion_pct_neutral = row_neutral.projected_cushion_pct
+            row_neutral.cushion_pct_conservative = row_neutral.projected_cushion_pct
+            return row_neutral
+
+        row_cons = self._eval_single_scenario(
+            summary=summary,
+            positions=positions,
+            currencies=currencies,
+            label=label,
+            spy_shock_pct=spy_shock_pct,
+            margin_mult=margin_mult,
+            fx_usd_appreciation_pct=fx_usd_appreciation_pct,
+            scale=scale,
+            conservative_beta=True,
+        )
+        # 比較兩次結果，取較差（超額流動性較低或燈號較嚴重）作為主判定，並保留雙端區間
+        worse = (
+            row_cons
+            if (
+                _VERDICT_SEVERITY[row_cons.status] > _VERDICT_SEVERITY[row_neutral.status]
+                or row_cons.projected_excess_liquidity <= row_neutral.projected_excess_liquidity
+            )
+            else row_neutral
+        )
+        worse.cushion_pct_neutral = row_neutral.projected_cushion_pct
+        worse.cushion_pct_conservative = row_cons.projected_cushion_pct
+        return worse
 
     def _eval_single_scenario(
         self,
@@ -140,40 +265,70 @@ class PortfolioStressTester:
         spy_shock_pct: float,
         margin_mult: float,
         fx_usd_appreciation_pct: float,
+        scale: float = 1.0,
+        conservative_beta: bool = False,
     ) -> StressScenarioRow:
         spy_ret = spy_shock_pct / 100.0
         fx_drop = fx_usd_appreciation_pct / 100.0
 
+        base_est_mmr = sum(p.abs_notional_usd * p.maint_margin_rate for p in positions)
         portfolio_pnl = 0.0
-        stressed_mmr = 0.0
+        stress_est_mmr = 0.0
 
         for p in positions:
-            pos_ret = max(-0.98, spy_ret * p.beta)
+            if p.asset_class == AssetClass.CASH:
+                # 外匯部位走匯率衝擊，不套股票 SPY Beta
+                pos_ret = -fx_drop if not p.symbol.startswith("USD.") else fx_drop
+            else:
+                b_eff = p.beta_for(conservative=conservative_beta)
+                pos_ret = max(-0.98, spy_ret * b_eff)
+
             pnl_i = p.market_value_usd * pos_ret
             portfolio_pnl += pnl_i
 
             stressed_notional = max(0.0, p.abs_notional_usd * (1.0 + (pos_ret if p.quantity >= 0 else -pos_ret)))
             stressed_rate = min(1.0, p.maint_margin_rate * margin_mult)
-            stressed_mmr += stressed_notional * stressed_rate
+            stress_est_mmr += stressed_notional * stressed_rate
+
+        # 第 4 項（經核准改進版）：同時計算「加法公式」與「比例公式」，取兩者較大者
+        official_base_mmr = (summary.maint_margin_req * scale) if summary.maint_margin_req > 0 else base_est_mmr
+        mmr_additive = max(0.0, official_base_mmr + (stress_est_mmr - base_est_mmr))
+        mmr_proportional = (
+            official_base_mmr * (stress_est_mmr / base_est_mmr)
+            if base_est_mmr > 1e-6
+            else official_base_mmr
+        )
+        stressed_mmr = max(mmr_additive, mmr_proportional)
+        calib_factor = (stressed_mmr / stress_est_mmr) if stress_est_mmr > 1e-6 else 1.0
 
         fx_impact = sum(
-            -abs(c.effective_collateral_usd) * fx_drop
+            -abs(c.effective_collateral_usd if c.effective_collateral_usd is not None else (c.usd_equivalent or 0.0)) * fx_drop
             for c in currencies
-            if c.currency != "USD" and c.cash_balance > 0
+            if c.currency != "USD" and c.cash_balance > 0 and c.usd_equivalent is not None
         )
 
         proj_nlv = summary.net_liquidation + portfolio_pnl + fx_impact
         proj_elv = summary.equity_with_loan + portfolio_pnl + fx_impact
         proj_excess = proj_elv - stressed_mmr
-        proj_cushion_pct = (proj_excess / max(proj_nlv, 1.0)) * 100.0 if proj_nlv > 0 else -100.0
-        proj_margin_ratio = (proj_nlv / stressed_mmr * 100.0) if (stressed_mmr > 0 and proj_nlv > 0) else (0.0 if proj_nlv <= 0 else 999.0)
+        proj_cushion_pct = (proj_excess / proj_nlv) * 100.0 if proj_nlv > 0 else -100.0
 
-        nlv_dd_pct = abs(min(0.0, proj_nlv - summary.net_liquidation)) / max(summary.net_liquidation, 1.0) * 100.0
+        # 補充 C：維持率統一採 ELV ÷ MMR
+        if stressed_mmr <= 0:
+            proj_margin_ratio = 999.0 if proj_elv > 0 else 0.0
+        elif proj_elv <= 0:
+            proj_margin_ratio = 0.0
+        else:
+            proj_margin_ratio = (proj_elv / stressed_mmr) * 100.0
 
-        # 雙維度狀態判定：1. 保證金強平生死線 (Cushion / Excess Liq)  2. 總淨值大幅回撤警戒 (NLV Drawdown)
+        nlv_dd_pct = (
+            abs(min(0.0, proj_nlv - summary.net_liquidation)) / summary.net_liquidation * 100.0
+            if summary.net_liquidation > 0
+            else 100.0
+        )
+
         if proj_excess <= 0 or proj_nlv <= 0:
             status = RiskVerdict.REJECT
-            detail = "🔴 觸發 IB 強制砍倉 (斷頭)"
+            detail = "🔴 觸發 IB 自動強平 (Excess <= 0)"
         elif proj_cushion_pct < 10.0:
             status = RiskVerdict.REJECT
             detail = f"🔴 強平紅線高危 (Cushion {proj_cushion_pct:.1f}%)"
@@ -204,34 +359,49 @@ class PortfolioStressTester:
             projected_margin_ratio_pct=round(proj_margin_ratio, 2),
             status=status,
             status_detail=detail,
+            margin_calibration_factor=round(calib_factor, 6),
         )
 
     def _build_deleveraging_plan(
         self,
+        summary,
         positions: List[Position],
         target_row: StressScenarioRow,
         shortfall_usd: float,
+        scale: float = 1.0,
     ) -> Tuple[List[DeleveragingAction], float, float]:
         if shortfall_usd <= 0 or not positions:
             return [], target_row.projected_excess_liquidity, target_row.projected_cushion_pct
 
         spy_ret = target_row.spy_shock_pct / 100.0
         margin_mult = target_row.margin_hike_multiplier
+        fx_drop = target_row.fx_usd_appreciation_pct / 100.0
+        calib_factor = target_row.margin_calibration_factor
+
+        base_est_mmr = sum(p.abs_notional_usd * p.maint_margin_rate for p in positions)
+        official_base_mmr = (summary.maint_margin_req * scale) if summary.maint_margin_req > 0 else base_est_mmr
+        base_calib_factor = (official_base_mmr / base_est_mmr) if base_est_mmr > 1e-6 else 1.0
 
         scored_candidates = []
         for p in positions:
             if p.abs_notional_usd <= 0:
                 continue
-            pos_ret = max(-0.98, spy_ret * p.beta)
+            if p.asset_class == AssetClass.CASH:
+                pos_ret = -fx_drop if not p.symbol.startswith("USD.") else fx_drop
+            else:
+                pos_ret = max(-0.98, spy_ret * p.beta_for(conservative=True))
+
             avoided_loss_per_dollar = max(0.0, -pos_ret) if p.quantity > 0 else max(0.0, pos_ret)
             stressed_rate = min(1.0, p.maint_margin_rate * margin_mult)
             stressed_notional_ratio = max(0.0, 1.0 + (pos_ret if p.quantity >= 0 else -pos_ret))
-            stressed_mmr_saved_per_dollar = stressed_notional_ratio * stressed_rate
+            # 第 4 項改進：乘上與壓力測試相同的官方保證金校正係數，使減倉前後緩衝率精確一致
+            stressed_mmr_saved_per_dollar = stressed_notional_ratio * stressed_rate * calib_factor
 
             stress_excess_gain_per_dollar = avoided_loss_per_dollar + stressed_mmr_saved_per_dollar
 
             no_stop_penalty_bonus = 12.0 if p.stop_loss_price is None else 0.0
-            slippage_penalty = min(25.0, p.spread_bps * 0.6)
+            sp_bps = p.spread_bps if p.spread_bps is not None else 8.0
+            slippage_penalty = min(25.0, sp_bps * 0.6)
             score = stress_excess_gain_per_dollar * 100.0 + no_stop_penalty_bonus - slippage_penalty
             scored_candidates.append((score, stress_excess_gain_per_dollar, p))
 
@@ -250,25 +420,29 @@ class PortfolioStressTester:
             needed_notional = remaining_shortfall / gain_per_dollar
             sell_notional = min(p.abs_notional_usd, needed_notional)
             unit_val = 1.0 if (p.asset_class == AssetClass.CASH and p.symbol.startswith("USD.")) else p.market_price
-            raw_qty = sell_notional / max(unit_val, 1e-6)
+            if unit_val <= 0:
+                continue
+            raw_qty = sell_notional / unit_val
             if p.asset_class == AssetClass.CASH:
                 sell_qty = min(abs(p.quantity), max(1000.0, math.ceil(raw_qty / 1000.0) * 1000.0))
             else:
                 sell_qty = min(abs(p.quantity), float(max(1, math.ceil(raw_qty))))
 
             actual_notional = sell_qty * unit_val
-            immediate_mmr_released = actual_notional * p.maint_margin_rate
+            immediate_mmr_released = actual_notional * p.maint_margin_rate * base_calib_factor
             stress_excess_gained = actual_notional * gain_per_dollar
-            beta_reduced = actual_notional * abs(p.beta)
+            b_eff = p.beta_for(conservative=True)
+            beta_reduced = actual_notional * abs(b_eff)
 
             reasons_tag = []
             if p.maint_margin_rate >= 0.35:
-                reasons_tag.append(f"高保證金佔用 ({p.maint_margin_rate*100:.0f}%)")
-            if p.beta >= 1.6:
-                reasons_tag.append(f"高 Beta 波動 ({p.beta:.2f})")
+                reasons_tag.append(f"高保證金假設率 ({p.maint_margin_rate*100:.0f}%)")
+            if b_eff >= 1.6:
+                tag_suffix = " (保守上界)" if not p.has_beta else ""
+                reasons_tag.append(f"高 Beta 波動 ({b_eff:.2f}{tag_suffix})")
             if p.stop_loss_price is None:
                 reasons_tag.append("未設停損裸奔")
-            if p.spread_bps <= 3.0:
+            if p.spread_bps is not None and p.spread_bps <= 3.0:
                 reasons_tag.append(f"高流動性低滑價 ({p.spread_bps:.1f} bps)")
 
             actions.append(
@@ -289,5 +463,5 @@ class PortfolioStressTester:
             total_gained_in_stress += stress_excess_gained
 
         post_excess = target_row.projected_excess_liquidity + total_gained_in_stress
-        post_cushion = (post_excess / max(target_row.projected_nlv, 1.0)) * 100.0
+        post_cushion = (post_excess / target_row.projected_nlv) * 100.0 if target_row.projected_nlv > 0 else -100.0
         return actions, post_excess, post_cushion

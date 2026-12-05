@@ -1,4 +1,4 @@
-"""Dual-Provider AI Risk Copilot (supports Gemini Interactions API, Anthropic Claude, and Smart Offline CRO Mode)."""
+"""Dual-Provider AI Risk Copilot (supports Gemini Interactions API, Anthropic Claude, and Deterministic Rule Engine)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from agent.prompts import CRO_SYSTEM_PROMPT
 from agent.tools import AgentToolExecutor, get_claude_tools, get_gemini_tools
@@ -16,11 +16,10 @@ from core.models import OrderProposal
 
 
 SUPPORTED_GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-4-hydrogen",
-    "gemini-4-argon",
-    "gemini-4-neon",
     "gemini-4-carbon",
-    "gemini-3.5-flash-lite",
 ]
 
 SUPPORTED_CLAUDE_MODELS = [
@@ -30,17 +29,57 @@ SUPPORTED_CLAUDE_MODELS = [
 ]
 
 
+def check_provider_models(provider: str, api_key: str) -> Tuple[bool, List[str], str]:
+    """
+    第 5 項 (c)：按需向官方 API 查詢帳號實際可用的模型清單（由側欄按鈕觸發並快取，不在啟動時自動連網）。
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return False, [], "請先輸入 API Key 再執行模型清單檢查。"
+
+    try:
+        if provider == "gemini":
+            from google import genai  # type: ignore
+
+            client = genai.Client(api_key=key)
+            names: List[str] = []
+            for m in client.models.list():
+                raw_name = getattr(m, "name", "") or ""
+                short = raw_name.replace("models/", "")
+                if "gemini" in short.lower():
+                    names.append(short)
+            if not names:
+                return False, [], "連線成功，但未查到任何 Gemini 模型。"
+            return True, sorted(dict.fromkeys(names)), f"成功查得 {len(names)} 個可用 Gemini 模型。"
+
+        if provider == "claude":
+            import anthropic  # type: ignore
+
+            client = anthropic.Anthropic(api_key=key)
+            page = client.models.list()
+            data = getattr(page, "data", []) or []
+            names = [getattr(item, "id", "") for item in data if getattr(item, "id", "")]
+            if not names:
+                return False, [], "連線成功，但未查到任何 Claude 模型。"
+            return True, names, f"成功查得 {len(names)} 個可用 Claude 模型。"
+
+        return True, ["deterministic-cro-engine"], "目前為內建規則引擎模式（免金鑰離線執行）。"
+    except Exception as exc:
+        return False, [], f"查詢可用模型失敗：{type(exc).__name__}: {exc}"
+
+
 @dataclass
 class CopilotTurnResponse:
     reply_markdown: str
     provider_used: str
+    is_rule_engine: bool = False
     tool_calls_made: List[Dict[str, Any]] = field(default_factory=list)
     staged_orders: List[OrderProposal] = field(default_factory=list)
     gemini_interaction_id: Optional[str] = None
 
 
 class LiquidityGuardCopilot:
-    """統一對話控制器：自動調度 Gemini 4 Interactions API、Claude Tool Use 或內建離線規則引擎"""
+    """統一對話控制器：調度 Gemini Interactions API、Claude Tool Use 或內建規則引擎（明確標示回答來源）"""
 
     def __init__(
         self,
@@ -50,19 +89,23 @@ class LiquidityGuardCopilot:
         anthropic_api_key: Optional[str] = None,
     ) -> None:
         self.provider = provider.lower()
-        self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY", "").strip()
-        self.anthropic_api_key = anthropic_api_key or os.getenv("ANTHROPIC_API_KEY", "").strip()
+        self.gemini_api_key = (gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
+        self.anthropic_api_key = (anthropic_api_key if anthropic_api_key is not None else os.getenv("ANTHROPIC_API_KEY", "")).strip()
 
         if self.provider == "gemini":
-            raw_m = model_name or os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
-            # 若誤填舊版已淘汰模型，自動升級為 gemini-4-hydrogen
-            if raw_m.startswith(("gemini-1.5", "gemini-2.0", "gemini-2.5")):
-                raw_m = "gemini-4-hydrogen"
-            self.model_name = raw_m
+            self.model_name = model_name or os.getenv("GEMINI_MODEL", SUPPORTED_GEMINI_MODELS[0])
         elif self.provider == "claude":
-            self.model_name = model_name or os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
+            self.model_name = model_name or os.getenv("CLAUDE_MODEL", SUPPORTED_CLAUDE_MODELS[0])
         else:
             self.model_name = "deterministic-cro-engine"
+
+    @property
+    def will_use_rule_engine(self) -> bool:
+        if self.provider == "gemini" and self.gemini_api_key:
+            return False
+        if self.provider == "claude" and self.anthropic_api_key:
+            return False
+        return True
 
     def chat(
         self,
@@ -84,7 +127,7 @@ class LiquidityGuardCopilot:
             except Exception as exc:
                 fallback = self._run_offline_smart_cro(user_message, executor)
                 fallback.reply_markdown = (
-                    f"> ⚠️ **Gemini API 連線提醒**（`{exc}`）——已自動無縫切換至**內建量化風控推論引擎**完成精算：\n\n"
+                    f"> ⚠️ **Gemini API 呼叫失敗**（`{exc}`）——本次改由**規則引擎（非 AI）**依工具數據產出報告：\n\n"
                     + fallback.reply_markdown
                 )
                 return fallback
@@ -99,16 +142,15 @@ class LiquidityGuardCopilot:
             except Exception as exc:
                 fallback = self._run_offline_smart_cro(user_message, executor)
                 fallback.reply_markdown = (
-                    f"> ⚠️ **Claude API 連線提醒**（`{exc}`）——已自動無縫切換至**內建量化風控推論引擎**完成精算：\n\n"
+                    f"> ⚠️ **Claude API 呼叫失敗**（`{exc}`）——本次改由**規則引擎（非 AI）**依工具數據產出報告：\n\n"
                     + fallback.reply_markdown
                 )
                 return fallback
 
-        # 未設定 API Key 或明確選擇離線模式時，使用 100% 確定性量化風控推論引擎（期末 Demo 斷網也穩如泰山）
         return self._run_offline_smart_cro(user_message, executor)
 
     # ------------------------------------------------------------------
-    # 1. Google Gemini Interactions API (google-genai >= 3.5.0)
+    # 1. Google Gemini API (支援 Interactions API 與 generate_content 雙相容)
     # ------------------------------------------------------------------
     def _run_gemini_interactions(
         self,
@@ -119,8 +161,10 @@ class LiquidityGuardCopilot:
         from google import genai  # type: ignore
 
         client = genai.Client(api_key=self.gemini_api_key)
-        tools = get_gemini_tools()
+        if not hasattr(client, "interactions"):
+            raise RuntimeError("目前安裝之 google-genai 套件版本不含 client.interactions 介面")
 
+        tools = get_gemini_tools()
         create_kwargs: Dict[str, Any] = {
             "model": self.model_name,
             "input": user_message,
@@ -132,7 +176,6 @@ class LiquidityGuardCopilot:
 
         interaction = client.interactions.create(**create_kwargs)
 
-        # 多輪工具呼叫迴圈 (最多 6 輪，支援先查帳戶 -> 再跑守門員/網格 -> 再建立待審批單)
         for _ in range(6):
             fn_calls = [
                 step for step in (interaction.steps or []) if getattr(step, "type", "") == "function_call"
@@ -170,6 +213,7 @@ class LiquidityGuardCopilot:
         return CopilotTurnResponse(
             reply_markdown=reply_text,
             provider_used=f"Google Gemini ({self.model_name})",
+            is_rule_engine=False,
             tool_calls_made=executor.audit_logs,
             staged_orders=executor.staged_orders,
             gemini_interaction_id=getattr(interaction, "id", None),
@@ -231,19 +275,19 @@ class LiquidityGuardCopilot:
         return CopilotTurnResponse(
             reply_markdown=final_text or "已完成風控試算，請查看下方審計紀錄。",
             provider_used=f"Anthropic Claude ({self.model_name})",
+            is_rule_engine=False,
             tool_calls_made=executor.audit_logs,
             staged_orders=executor.staged_orders,
         )
 
     # ------------------------------------------------------------------
-    # 3. 內建智慧量化風控官備援引擎 (無 API Key / 斷網時自動啟用，呼叫同一套工具)
+    # 3. 內建確定性規則引擎（無 API Key 或選擇離線模式時執行，明確標示為「規則引擎（非 AI）」）
     # ------------------------------------------------------------------
     def _run_offline_smart_cro(self, user_message: str, executor: AgentToolExecutor) -> CopilotTurnResponse:
         msg_upper = user_message.upper()
         snap = json.loads(executor.execute("get_ibkr_account_snapshot", {}))
         acct = snap["account_summary"]
 
-        # 偵測訊息中提及的標的代號
         detected_symbol: Optional[str] = None
         for known_sym in DEFAULT_ASSET_CATALOG.keys():
             if known_sym in msg_upper or known_sym.replace(".", "/") in msg_upper:
@@ -256,6 +300,13 @@ class LiquidityGuardCopilot:
             elif "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
                 detected_symbol = "SPY"
 
+        verdict_badges = {
+            "PASS": "🟢 綠燈放行",
+            "WARNING": "🟡 黃燈警戒",
+            "REJECT": "🔴 紅燈攔截",
+            "UNAVAILABLE": "⚪ 資料不足停用",
+        }
+
         # 情境 A：網格交易規劃 / 破網測試
         if any(k in user_message for k in ["網格", "grid", "Grid", "破網"]):
             sym = detected_symbol or "NVDA"
@@ -267,19 +318,20 @@ class LiquidityGuardCopilot:
                     {"symbol": sym, "grid_count": 8, "shares_per_grid": shares_per_g},
                 )
             )
-            badge = {"PASS": "🟢 通過審查", "WARNING": "🟡 黃燈警戒", "REJECT": "🔴 紅燈攔截"}[res["verdict"]]
+            badge = verdict_badges.get(res["verdict"], res["verdict"])
+            beta_txt = f"{res['beta']:.2f}" if res.get("beta") is not None else "缺資料"
             lines = [
-                f"### 🛡️ CRO 網格流動性與破網停損審查報告：{sym}（{badge}）",
+                f"### 🛡️ 網格流動性與破網停損審查報告：{sym}（{badge}）",
                 "",
-                "做網格交易絕對不能只看單格震盪價差，必須先算**「價格一路跌穿下界買滿倉時，會不會在碰到停損價之前先被 IB 強制砍倉」**：",
+                "做網格交易不能只看單格震盪價差，必須先算**「價格一路跌穿下界買滿倉時，會不會在碰到停損價之前先讓超額流動性跌破零」**：",
                 "",
-                f"- **現價 / 日均波幅 ATR(14)**：`${res['current_price']:,.2f}` / `${res['atr_14']:,.2f}`（風險係數 Beta `{res['beta']}`）",
+                f"- **現價 / 日均波幅 ATR(14)**：`${res['current_price']:,.2f}` / `${res['atr_14']:,.2f}`（Beta `{beta_txt}`）",
                 f"- **動態 ATR 網格區間**：`${res['lower_price']:,.2f}` ~ `${res['upper_price']:,.2f}`（共 `{res['grid_count']}` 格，單格間距 `${res['grid_step_usd']:,.2f}`）",
                 f"- **破網硬停損價**：`${res['stop_loss_price']:,.2f}`",
                 f"- **滿倉最大累積股數 / 總投入本金**：`{res['total_max_shares']:,.0f} 股` / `${res['total_capital_required_usd']:,.0f}`",
                 f"- **跌至破網停損時剩餘超額流動性 (Excess Liquidity)**：`${res['worst_case_excess_liquidity_at_stop']:,.0f}`（Cushion `{res['worst_case_cushion_at_stop_pct']:.1f}%`）",
                 f"- **破網最大總虧損**：`${res['total_loss_at_stop_usd']:,.0f}`（佔帳戶總淨值 `{res['total_loss_at_stop_pct_nlv']:.2f}%`）",
-                f"- **安全每格股數上限**：**`{res['safe_shares_per_grid']:,.0f} 股 / 格`**",
+                f"- **建議安全每格股數上限**：**`{res['safe_shares_per_grid']:,.0f} 股 / 格`**",
                 "",
                 "#### 關鍵風控結論",
             ]
@@ -287,7 +339,8 @@ class LiquidityGuardCopilot:
                 lines.append(f"- {n}")
             return CopilotTurnResponse(
                 reply_markdown="\n".join(lines),
-                provider_used="內建確定性量化風控推論引擎 (Offline CRO Mode)",
+                provider_used="規則引擎（非 AI）",
+                is_rule_engine=True,
                 tool_calls_made=executor.audit_logs,
                 staged_orders=executor.staged_orders,
             )
@@ -295,14 +348,20 @@ class LiquidityGuardCopilot:
         # 情境 B：外匯保證金 / 跨幣別負美元診斷
         if any(k in user_message for k in ["外匯", "換匯", "匯率", "跨幣別", "負美元", "日圓", "台幣", "雙殺", "FX", "fx"]):
             fx_res = json.loads(executor.execute("analyze_fx_and_currency_liquidity", {}))
-            badge = {"PASS": "🟢 結構健康", "WARNING": "🟡 跨幣別錯配警示", "REJECT": "🔴 股匯雙殺高危"}[fx_res["verdict"]]
+            badge = verdict_badges.get(fx_res["verdict"], fx_res["verdict"])
+            hc_str = f"${fx_res['total_haircut_loss_usd']:,.0f}" if fx_res.get("total_haircut_loss_usd") is not None else "未設定"
+            int_str = (
+                f"${fx_res['estimated_annual_net_interest_usd']:,.0f} / 年（佔淨值 {fx_res['annual_interest_drag_pct_nlv']:.2f}%）"
+                if fx_res.get("estimated_annual_net_interest_usd") is not None and fx_res.get("annual_interest_drag_pct_nlv") is not None
+                else "未設定"
+            )
             lines = [
-                f"### 💱 CRO 跨幣別資金水位與外匯保證金診斷（{badge}）",
+                f"### 💱 跨幣別資金水位與外匯保證金診斷（{badge}）",
                 "",
-                f"- **非美正現金抵押總額**：`${fx_res['total_positive_collateral_usd']:,.0f}`（被 IB 扣減 Haircut 折價：`${fx_res['total_haircut_loss_usd']:,.0f}`）",
+                f"- **非美正現金抵押總額**：`${fx_res['total_positive_collateral_usd']:,.0f}`（跨幣別 Haircut 折損：`{hc_str}`）",
                 f"- **負美元融資借款 (Negative USD Cash)**：`-${fx_res['negative_usd_loan']:,.0f}`",
-                f"- **預估全年淨利息收支**：`${fx_res['estimated_annual_net_interest_usd']:,.0f} / 年`（對淨值拖累 `{fx_res['annual_interest_drag_pct_nlv']:.2f}%`）",
-                f"- **股匯雙殺壓力測試 (-8% 美股 / -8% 非美匯率)**：超額流動性將變為 `${fx_res['dual_shock_excess_liquidity']:,.0f}`（Cushion `{fx_res['dual_shock_cushion_pct']:.1f}%`）",
+                f"- **預估全年淨利息收支**：`{int_str}`",
+                f"- **股匯雙殺壓力測試 (-8% 美股 / -8% 非美匯率)**：超額流動性 `${fx_res['dual_shock_excess_liquidity']:,.0f}`（Cushion `{fx_res['dual_shock_cushion_pct']:.1f}%`）",
                 "",
                 "#### 資金調度與換匯平帳建議",
             ]
@@ -310,7 +369,8 @@ class LiquidityGuardCopilot:
                 lines.append(f"- {r}")
             return CopilotTurnResponse(
                 reply_markdown="\n".join(lines),
-                provider_used="內建確定性量化風控推論引擎 (Offline CRO Mode)",
+                provider_used="規則引擎（非 AI）",
+                is_rule_engine=True,
                 tool_calls_made=executor.audit_logs,
                 staged_orders=executor.staged_orders,
             )
@@ -324,12 +384,19 @@ class LiquidityGuardCopilot:
             check = json.loads(
                 executor.execute("evaluate_pretrade_order", {"symbol": sym, "side": side, "quantity": qty})
             )
-            badge = {"PASS": "🟢 綠燈放行", "WARNING": "🟡 黃燈警戒", "REJECT": "🔴 紅燈攔截"}[check["verdict"]]
+            badge = verdict_badges.get(check["verdict"], check["verdict"])
 
-            # 自動準備修正後的安全委託單至待審批區
-            safe_q = check["max_safe_quantity"] if check["verdict"] != "PASS" else qty
-            stage_qty = min(qty, safe_q) if side == "BUY" else qty
-            if stage_qty > 0:
+            safe_q = check.get("max_safe_quantity")
+            stage_qty: float = 0.0
+            if check["verdict"] != "UNAVAILABLE" and check.get("submit_allowed"):
+                if side == "SELL":
+                    stage_qty = qty
+                elif check["verdict"] == "PASS":
+                    stage_qty = qty
+                elif safe_q is not None and safe_q > 0:
+                    stage_qty = min(qty, float(safe_q))
+
+            if stage_qty > 0 and check.get("reference_price"):
                 executor.execute(
                     "stage_order_for_approval",
                     {
@@ -337,43 +404,60 @@ class LiquidityGuardCopilot:
                         "side": side,
                         "quantity": stage_qty,
                         "limit_price": check["reference_price"],
-                        "stop_loss_price": check["suggested_stop_loss"] if side == "BUY" else None,
-                        "rationale": f"經 CRO 守門員審核 ({check['verdict']})，控制在安全流動性緩衝與 2x ATR 保護性停損內。",
+                        "stop_loss_price": check.get("suggested_stop_loss") if side == "BUY" else None,
+                        "rationale": f"經守門員審核 ({check['verdict']})，控制在自訂安全緩衝線與 2x ATR 停損內。",
                     },
                 )
+
+            beta_str = f"{check['symbol_beta']:.2f}" if check.get("symbol_beta") is not None else "無法評估"
+            atr_str = (
+                f"${check['symbol_atr_14']:,.2f} ({check['symbol_atr_pct']:.2f}%)"
+                if check.get("symbol_atr_14") is not None and check.get("symbol_atr_pct") is not None
+                else "無法評估"
+            )
+            slip_str = f"{check['estimated_slippage_bps']:.1f} bps" if check.get("estimated_slippage_bps") is not None else "無法評估"
+            stop_str = (
+                f"${check['suggested_stop_loss']:,.2f}（單筆折損 ${check['stop_loss_risk_usd']:,.0f}，佔 NLV {check['stop_loss_risk_pct_nlv']:.2f}%）"
+                if check.get("suggested_stop_loss") is not None and check.get("stop_loss_risk_usd") is not None
+                else "無法評估"
+            )
+            safe_q_str = f"{safe_q:,.0f}" if safe_q is not None else "無法評估"
 
             lines = [
                 f"### 🚦 下單前風控守門員裁決：{side} {qty:,.0f} {sym} ➔ {badge}",
                 "",
-                "> 💡 **風控長提醒**：切勿因為標的短線急拉或「價格漲跌加速度」強勁就重倉追價！在 IBKR 實盤中，我們只看這筆單會不會把你的 `Excess Liquidity` 推向強平邊緣：",
+                "> 💡 **風控提醒**：切勿因為標的短線急拉或「價格漲跌加速度」強勁就重倉追價！請先確認報價有效性，並檢視這筆單對 `Excess Liquidity`（IBKR 官方強平線 `< $0`）與本專案自訂緩衝門檻（`>= 15%`）的影響：",
                 "",
-                f"| 指標項目 | 下單前 | 下單後預估 | 安全標準 |",
-                f"| :--- | :---: | :---: | :---: |",
-                f"| **超額流動性 (Excess Liquidity)** | `${check['pre_excess_liquidity']:,.0f}` | `${check['post_excess_liquidity']:,.0f}` | `> $0` (強平線) |",
-                f"| **IB Cushion 緩衝率** | `{check['pre_cushion_pct']:.1f}%` | `{check['post_cushion_pct']:.1f}%` | `>= 15.0%` |",
-                f"| **等效維持率** | `{check['pre_effective_margin_pct']:.1f}%` | `{check['post_effective_margin_pct']:.1f}%` | 越高越安全 |",
-                f"| **Beta 風險調整後槓桿** | `{check['pre_beta_leverage']:.2f}x` | `{check['post_beta_leverage']:.2f}x` | `<= 2.20x` |",
+                "| 指標項目 | 下單前 | 下單後預估 | 門檻說明 |",
+                "| :--- | :---: | :---: | :---: |",
+                f"| **超額流動性 (Excess Liquidity)** | `${check['pre_excess_liquidity']:,.0f}` | `${check['post_excess_liquidity']:,.0f}` | `> $0` (IBKR 強平線) |",
+                f"| **IB Cushion 緩衝率** | `{check['pre_cushion_pct']:.1f}%` | `{check['post_cushion_pct']:.1f}%` | `>= 15.0%` (自訂綠燈) |",
+                f"| **等效維持率 (ELV÷MMR)** | `{check['pre_effective_margin_pct']:.1f}%` | `{check['post_effective_margin_pct']:.1f}%` | 本專案自訂指標 |",
+                f"| **Beta 風險調整後槓桿** | `{check['pre_beta_leverage']:.2f}x` | `{check['post_beta_leverage']:.2f}x` | `<= 2.20x` (自訂上限) |",
                 "",
-                f"- **標的風險與市場流動性**：Beta `{check['symbol_beta']}` ｜ 日均波幅 ATR `${check['symbol_atr_14']:,.2f}` (`{check['symbol_atr_pct']:.2f}%`) ｜ 流動性評級 `{check['market_liquidity_grade']}`（預估滑價 `{check['estimated_slippage_bps']:.1f} bps`）",
-                f"- **2x ATR 建議停損價**：`${check['suggested_stop_loss']:,.2f}`（單筆停損折損 `${check['stop_loss_risk_usd']:,.0f}`，佔 NLV `{check['stop_loss_risk_pct_nlv']:.2f}%`）",
-                f"- **CRO 核定最大安全數量**：**`{check['max_safe_quantity']:,.0f}`**",
+                f"- **報價來源與狀態**：`{check.get('quote_label', '未知')}`",
+                f"- **標的風險與市場流動性**：Beta `{beta_str}` ｜ ATR(14) `{atr_str}` ｜ 流動性評級 `{check['market_liquidity_grade']}`（預估滑價 `{slip_str}`）",
+                f"- **2x ATR 建議停損價**：`{stop_str}`",
+                f"- **核定最大安全數量**：**`{safe_q_str}`**",
                 "",
                 "#### 審查明細與操作建議",
             ]
             for r in check["reasons"] + check["recommendations"]:
                 lines.append(f"- {r}")
             if executor.staged_orders:
+                so = executor.staged_orders[-1]
                 lines.append(
-                    f"\n✅ 已為您將調整後的安全委託單（`{side} {stage_qty:,.0f} {sym}`，附帶停損價 `${check['suggested_stop_loss']:,.2f}`）送至下方**待人工核准執行卡**。"
+                    f"\n✅ 已將調整後委託單（`{side} {so.quantity:,.0f} {sym}` ＠ `${so.limit_price or 0:,.2f}`）送至下方**待人工核准執行卡**（報價 60 秒內有效）。"
                 )
             return CopilotTurnResponse(
                 reply_markdown="\n".join(lines),
-                provider_used="內建確定性量化風控推論引擎 (Offline CRO Mode)",
+                provider_used="規則引擎（非 AI）",
+                is_rule_engine=True,
                 tool_calls_made=executor.audit_logs,
                 staged_orders=executor.staged_orders,
             )
 
-        # 情境 D：預設執行全帳戶流動性健檢 + 黑天鵝壓力測試減倉建議
+        # 情境 D：全帳戶流動性健檢 + 壓力測試減倉建議
         stress = json.loads(executor.execute("run_portfolio_stress_test", {}))
         fx_res = json.loads(executor.execute("analyze_fx_and_currency_liquidity", {}))
         cushion_pct = acct["cushion"] * 100.0
@@ -382,12 +466,12 @@ class LiquidityGuardCopilot:
         lines = [
             f"### 📊 IBKR 帳戶資金流動性全方位健檢報告（{health_icon} Cushion `{cushion_pct:.1f}%`）",
             "",
-            f"- **淨清算價值 (NLV)**：`${acct['net_liquidation']:,.0f}` ｜ **維持保證金 (MMR)**：`${acct['maint_margin_req']:,.0f}`",
-            f"- **超額流動性 (Excess Liquidity)**：**`${acct['excess_liquidity']:,.0f}`**（距離 IB 盤中強平尚可承受 SPY 下跌 `{acct['distance_to_liquidation_pct']:.1f}%`）",
-            f"- **原始總槓桿 vs. Beta 風險係數槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:.2f}x`**",
+            f"- **淨清算價值 (NLV)**：`${acct['net_liquidation']:,.0f}` ｜ **維持保證金 (MMR)**：`${acct['maint_margin_req']:,.0f}`（來源：`{acct.get('maint_margin_source', 'demo')}`）",
+            f"- **超額流動性 (Excess Liquidity)**：**`${acct['excess_liquidity']:,.0f}`**（距離自動平倉可承受 SPY 下跌 `{acct['distance_to_liquidation_pct']:.1f}%`）",
+            f"- **原始總槓桿 vs. Beta 風險係數槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:.2f}x`**（Beta 涵蓋率 `{acct.get('beta_coverage_pct', 100.0):.1f}%`）",
             f"- **未掛設停損單之裸奔持倉**：`{acct['unprotected_positions_count']} 檔`",
             "",
-            "#### 🌪️ 黑天鵝壓力測試與動態減倉建議",
+            "#### 🌪️ 持倉壓力測試與動態減倉建議",
         ]
         for note in stress["summary_notes"]:
             lines.append(f"- {note}")
@@ -401,13 +485,14 @@ class LiquidityGuardCopilot:
                     f"`${act['margin_released_usd']:,.0f}` | `+${act['excess_liquidity_gained_usd']:,.0f}` | {act['reason']} |"
                 )
 
-        if fx_res["negative_usd_loan"] > 1000:
+        if fx_res["negative_usd_loan"] > 1000 and fx_res["conversion_recommendations"]:
             lines.append("\n#### 💱 跨幣別資金水位提醒")
             lines.append(f"- {fx_res['conversion_recommendations'][0]}")
 
         return CopilotTurnResponse(
             reply_markdown="\n".join(lines),
-            provider_used="內建確定性量化風控推論引擎 (Offline CRO Mode)",
+            provider_used="規則引擎（非 AI）",
+            is_rule_engine=True,
             tool_calls_made=executor.audit_logs,
             staged_orders=executor.staged_orders,
         )

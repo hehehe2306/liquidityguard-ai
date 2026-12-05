@@ -1,15 +1,88 @@
-"""Automated unit tests verifying IBKR liquidity accounting, Pre-Trade Gatekeeper, Grid Simulator, Stress Tester, FX Manager, and Copilot."""
+"""Automated unit tests verifying IBKR liquidity accounting, quote freshness gates, official margin calibration, Beta upper-bound intervals, FX missing-data rules, custom mode, and Copilot."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
+
+import pytest
 
 from agent.copilot import LiquidityGuardCopilot
+from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
 from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
-from core.ib_mock_adapter import MockIBAdapter
-from core.market_data import MarketDataProvider
-from core.models import OrderProposal, OrderSide, RiskVerdict
-from core.risk_engine import PreTradeRiskGatekeeper
+from core.ib_live_adapter import parse_ib_liquid_hours
+from core.ib_mock_adapter import MockIBAdapter, compute_account_summary_from_holdings
+from core.market_data import (
+    MarketDataProvider,
+    compute_ols_beta,
+    compute_volatility_ratio_upper_bound,
+)
+from core.models import (
+    AccountSummary,
+    AssetClass,
+    CurrencyBalance,
+    OrderProposal,
+    OrderSide,
+    Position,
+    Quote,
+    RiskVerdict,
+)
+from core.risk_engine import (
+    PreTradeRiskGatekeeper,
+    check_limit_price_collar,
+    evaluate_quote_gate,
+)
 from core.stress_tester import PortfolioStressTester
 
 
+class FakeLiveBroker(BrokerAdapter):
+    """不連網之假真實模式 Broker，用於精確驗證第 2、3、4、5 項與實盤鎖單規則。"""
+
+    def __init__(
+        self,
+        account_id: str,
+        summary: AccountSummary,
+        positions: List[Position],
+        currencies: List[CurrencyBalance],
+        quotes: Optional[Dict[str, Optional[Quote]]] = None,
+    ) -> None:
+        self.account_id = account_id
+        self._summary = summary
+        self._positions = positions
+        self._currencies = currencies
+        self._quotes = quotes or {}
+        self.is_connected = True
+
+    def get_account_summary(self) -> AccountSummary:
+        return self._summary.model_copy(deep=True)
+
+    def get_positions(self) -> List[Position]:
+        return [p.model_copy(deep=True) for p in self._positions]
+
+    def get_currency_balances(self) -> List[CurrencyBalance]:
+        return [c.model_copy(deep=True) for c in self._currencies]
+
+    def get_quote(self, symbol: str) -> Optional[Quote]:
+        return self._quotes.get(symbol.upper())
+
+    def what_if_margin_impact(self, proposal: OrderProposal) -> Optional[Tuple[float, float, float]]:
+        return None
+
+    def execute_order(self, proposal: OrderProposal) -> Dict[str, str | float]:
+        if is_real_trading_blocked(self.account_id, True):
+            raise PermissionError("Real account trading blocked")
+        return {"status": "SUBMITTED", "symbol": proposal.symbol, "side": proposal.side.value, "quantity": proposal.quantity}
+
+    def execute_fx_conversion(self, from_currency: str, to_currency: str, to_amount: float) -> Dict[str, str | float]:
+        if is_real_trading_blocked(self.account_id, True):
+            raise PermissionError("Real account FX blocked")
+        return {"status": "SUBMITTED", "from_currency": from_currency, "to_currency": to_currency, "bought_amount": to_amount}
+
+
+# ======================================================================
+# 既有 6 項核心功能回歸測試（模擬模式）
+# ======================================================================
 def test_account_scenarios_and_beta_leverage() -> None:
     md = MarketDataProvider(use_live_yfinance=False)
     broker_a = MockIBAdapter(md, "scenario_a_balanced")
@@ -19,7 +92,6 @@ def test_account_scenarios_and_beta_leverage() -> None:
 
     broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
     sum_b = broker_b.get_account_summary()
-    # 高槓桿科技股帳戶：Beta 加權槓桿顯著高於原始槓桿，且 Cushion 低於 15% 安全線
     assert sum_b.beta_weighted_leverage > sum_b.gross_leverage
     assert sum_b.cushion < 0.15
 
@@ -29,19 +101,16 @@ def test_pretrade_gatekeeper_blocks_reckless_momentum_and_illiquid_stock() -> No
     broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
     gate = PreTradeRiskGatekeeper()
 
-    # 1. 高槓桿狀態下盲目追高買進 400 股 TSLA -> 必須被 REJECT 攔截
     reckless_buy = OrderProposal(symbol="TSLA", side=OrderSide.BUY, quantity=400)
     res_reject = gate.evaluate(broker_b, md, reckless_buy)
     assert res_reject.verdict == RiskVerdict.REJECT
-    assert res_reject.max_safe_quantity < 400
+    assert res_reject.max_safe_quantity is not None and res_reject.max_safe_quantity < 400
 
-    # 2. 減倉賣出 300 股 NVDA -> 屬於釋放流動性，超額流動性提升且 PASS
     reduce_sell = OrderProposal(symbol="NVDA", side=OrderSide.SELL, quantity=300)
     res_pass = gate.evaluate(broker_b, md, reduce_sell)
     assert res_pass.verdict == RiskVerdict.PASS
     assert res_pass.post_excess_liquidity > res_pass.pre_excess_liquidity
 
-    # 3. 穩健帳戶買進巨量冷門低流動性股 ILLQ -> 佔 ADV 過高觸發流動性陷阱攔截
     broker_a = MockIBAdapter(md, "scenario_a_balanced")
     illq_buy = OrderProposal(symbol="ILLQ", side=OrderSide.BUY, quantity=3000, stop_loss_price=15.0)
     res_illq = gate.evaluate(broker_a, md, illq_buy)
@@ -54,12 +123,10 @@ def test_grid_simulator_detects_forced_liquidation_before_stop() -> None:
     broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
     sim = GridMarginSimulator()
 
-    # 在高槓桿帳戶再開大單位 TSLA 網格：必定在跌到破網停損價前先觸發 IB 強制平倉
     danger_grid = sim.simulate(broker_b, md, symbol="TSLA", grid_count=8, shares_per_grid=80)
     assert danger_grid.verdict == RiskVerdict.REJECT
     assert danger_grid.liquidated_before_stop is True
 
-    # 在穩健帳戶使用建議安全股數開 SPY 網格：可安全通過破網測試
     broker_a = MockIBAdapter(md, "scenario_a_balanced")
     probe = sim.simulate(broker_a, md, symbol="SPY", grid_count=8, shares_per_grid=50)
     safe_s = max(1.0, probe.safe_shares_per_grid)
@@ -87,10 +154,9 @@ def test_fx_manager_and_fxconv_eliminates_haircut_and_negative_usd() -> None:
     before_sum = broker_c.get_account_summary()
     fx_rep = fx_mgr.analyze(broker_c)
     assert fx_rep.negative_usd_loan > 80_000
-    assert fx_rep.total_haircut_loss_usd > 2_000
+    assert fx_rep.total_haircut_loss_usd is not None and fx_rep.total_haircut_loss_usd > 2_000
     assert fx_rep.verdict in (RiskVerdict.WARNING, RiskVerdict.REJECT)
 
-    # 執行台幣換美元平帳後，因消除了跨幣別 5% Haircut，含貸款資產 (ELV) 與超額流動性應立即上升！
     broker_c.execute_fx_conversion("TWD", "USD", 50_000.0)
     after_sum = broker_c.get_account_summary()
     assert after_sum.excess_liquidity > before_sum.excess_liquidity
@@ -103,4 +169,199 @@ def test_offline_cro_copilot_end_to_end() -> None:
 
     resp = copilot.chat("NVDA 今天漲跌加速度很猛，我要追高買進 500 股 NVDA！", broker, md)
     assert "紅燈攔截" in resp.reply_markdown
+    assert resp.is_rule_engine is True
     assert len(resp.tool_calls_made) >= 2
+
+
+# ======================================================================
+# 第 4 項測試：不反推單檔保證金率，壓力測試取「加法公式」與「比例公式」較大者
+# ======================================================================
+def test_item4_official_mmr_preserved_and_dual_formula_max() -> None:
+    pos = Position(
+        symbol="NVDA",
+        asset_class=AssetClass.STK,
+        quantity=320,
+        avg_cost=100.0,
+        market_price=100.0,  # notional = 32,000 -> est_mmr = 8,000 (25%)
+        beta=1.5,
+        beta_source="yahoo",
+        atr_14=4.0,
+        adv_usd=10_000_000_000,
+        spread_bps=1.0,
+        init_margin_rate=0.25,
+        maint_margin_rate=0.25,
+    )
+    ccy = [CurrencyBalance(currency="USD", cash_balance=18_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    base_sum = compute_account_summary_from_holdings("DUR394714", "Live", True, [pos], ccy)
+    # 模擬 IBKR 官方實收 MaintMarginReq = 10,000（比單檔 25% 假設估計 8,000 多收 2,000）
+    base_sum.maint_margin_req = 10_000.0
+    base_sum.est_maint_margin_sum = 8_000.0
+    base_sum.excess_liquidity = base_sum.equity_with_loan - 10_000.0
+
+    fake_broker = FakeLiveBroker("DUR394714", base_sum, [pos], ccy)
+    assert fake_broker.get_positions()[0].maint_margin_rate == 0.25
+    assert fake_broker.get_account_summary().maint_margin_gap == 2_000.0
+
+    tester = PortfolioStressTester()
+    rep = tester.run_stress_test(fake_broker, custom_spy_shock_pct=0.0, custom_margin_hike_mult=2.0, custom_fx_shock_pct=0.0)
+    # Baseline (跌 0%, 倍數 1.0)：結果精確等於 IBKR 官方值 10,000
+    assert rep.scenarios[0].projected_maint_margin == 10_000.0
+    # 跌 0%, 保證金倍數 2.0：加法公式 = 10,000 + (16,000 - 8,000) = 18,000；比例公式 = 10,000 * (16,000/8,000) = 20,000 -> 取較大者 20,000
+    assert rep.scenarios[-1].projected_maint_margin == 20_000.0
+
+
+# ======================================================================
+# 第 2 項 + 實盤鎖單測試：報價類型、交易時段、60 秒時效、模擬/真實分流、限價防呆
+# ======================================================================
+def test_item2_quote_gate_and_real_account_lock() -> None:
+    now = datetime(2026, 12, 4, 15, 30, tzinfo=timezone.utc)  # 美東週五 10:30 開盤中
+    liq_str = "20261204:0930-20261204:1600;20261205:CLOSED"
+    assert parse_ib_liquid_hours(liq_str, "US/Eastern", now) is True
+    after_close = datetime(2026, 12, 4, 22, 0, tzinfo=timezone.utc)  # 美東 17:00 休市
+    assert parse_ib_liquid_hours(liq_str, "US/Eastern", after_close) is False
+
+    fresh_live_q = Quote(
+        symbol="NVDA", last=140.0, bid=139.95, ask=140.05, source="ibkr",
+        market_data_type=1, in_trading_hours=True, received_at=now - timedelta(seconds=59),
+    )
+    stale_live_q = fresh_live_q.model_copy(update={"received_at": now - timedelta(seconds=61)})
+    delayed_q = fresh_live_q.model_copy(update={"market_data_type": 3})
+    frozen_q = fresh_live_q.model_copy(update={"market_data_type": 2, "in_trading_hours": False})
+
+    # Paper 帳戶 (D 開頭)：59 秒即時報價可送單；61 秒過期不可；延遲報價在開盤時允許試用並附警告；休市凍結報價不可
+    assert evaluate_quote_gate(True, True, False, fresh_live_q, now)[:2] == (True, True)
+    assert evaluate_quote_gate(True, True, False, stale_live_q, now)[:2] == (False, False)
+    ev_d, sub_d, _, warn_d = evaluate_quote_gate(True, True, False, delayed_q, now)
+    assert (ev_d, sub_d) == (True, True) and "延遲報價" in warn_d
+    assert evaluate_quote_gate(True, True, False, frozen_q, now)[:2] == (False, False)
+
+    # 真實帳戶 (U 開頭)：延遲報價一律拒絕審查；即時報價可審查但預設鎖定送單按鈕！
+    assert is_paper_account_id("DUR394714") is True
+    assert is_paper_account_id("U9988776") is False
+    assert is_real_trading_blocked("U9988776", True) is True
+    assert evaluate_quote_gate(True, False, True, delayed_q, now)[:2] == (False, False)
+    assert evaluate_quote_gate(True, False, True, fresh_live_q, now)[:2] == (True, False)
+
+    # 無報價 (last=None) -> 守門員回傳 UNAVAILABLE，不是 PASS / WARNING
+    md = MarketDataProvider(data_mode="demo")
+    mock_b = MockIBAdapter(md)
+    empty_q = Quote(symbol="NVDA", last=None, bid=None, ask=None, source="ibkr", market_data_type=1, in_trading_hours=True, received_at=now)
+    live_sum = mock_b.get_account_summary().model_copy(update={"is_live_ib": True, "account_id": "DUR394714"})
+    fb = FakeLiveBroker("DUR394714", live_sum, mock_b.get_positions(), mock_b.get_currency_balances(), {"NVDA": empty_q})
+    gate_res = PreTradeRiskGatekeeper().evaluate(fb, md, OrderProposal(symbol="NVDA", side=OrderSide.BUY, quantity=10), now=now)
+    assert gate_res.verdict == RiskVerdict.UNAVAILABLE
+    assert gate_res.submit_allowed is False
+
+    # 限價合理性防呆：買價高於 Ask > 1% 觸發二次確認
+    hit, _ = check_limit_price_collar(OrderSide.BUY, 142.0, fresh_live_q)
+    assert hit is True
+    hit_ok, _ = check_limit_price_collar(OrderSide.BUY, 140.5, fresh_live_q)
+    assert hit_ok is False
+
+
+# ======================================================================
+# 第 3 項 + 自訂模式測試：OLS Beta、波動度比上界、表外 missing、區間與涵蓋率
+# ======================================================================
+def test_item3_beta_math_missing_interval_and_custom_mode() -> None:
+    # 1. 月報酬 = 1.5 * SPY 報酬 -> OLS Beta = 1.5；少於 24 個月回傳 None
+    spy_m: Dict[str, float] = {}
+    stk_m: Dict[str, float] = {}
+    p_s, p_a = 100.0, 50.0
+    for m in range(30):
+        key = f"2024-{m // 12 + 1:02d}-{m % 12 + 1:02d}"
+        spy_m[key] = p_s
+        stk_m[key] = p_a
+        r = 0.02 if m % 2 == 0 else -0.015
+        p_s *= 1.0 + r
+        p_a *= 1.0 + 1.5 * r
+    b_est, r2, n_m = compute_ols_beta(stk_m, spy_m, min_periods=24)
+    assert b_est == pytest.approx(1.5, abs=0.01)
+    assert r2 == pytest.approx(1.0, abs=0.01)
+    short_m = dict(list(stk_m.items())[:20])
+    assert compute_ols_beta(short_m, spy_m, min_periods=24)[0] is None
+
+    # 2. 日線波動度比上界 σ_i / σ_SPY：至少 20 日可算出數學上界，不足 20 日回傳 None
+    spy_d: Dict[str, float] = {}
+    stk_d: Dict[str, float] = {}
+    ps, pa = 500.0, 80.0
+    for d in range(35):
+        dk = f"2026-10-{d + 1:02d}"
+        spy_d[dk] = ps
+        stk_d[dk] = pa
+        rs = 0.01 if d % 2 == 0 else -0.01
+        ra = -0.025 if d % 2 == 0 else 0.025  # 波動度為 SPY 的 2.5 倍
+        ps *= 1.0 + rs
+        pa *= 1.0 + ra
+    ub, nd = compute_volatility_ratio_upper_bound(stk_d, spy_d, min_days=20)
+    assert ub == pytest.approx(2.5, abs=0.02) and nd >= 20
+    assert compute_volatility_ratio_upper_bound(dict(list(stk_d.items())[:15]), spy_d, min_days=20)[0] is None
+
+    # 3. 表外代號無任何捏造預設值；切換自訂設定後可正常評估
+    md = MarketDataProvider(data_mode="demo")
+    unknown_prof = md.get_profile("NEWIPO")
+    assert unknown_prof.price is None
+    assert unknown_prof.beta is None and unknown_prof.beta_source == "missing"
+    assert unknown_prof.atr_14 is None and unknown_prof.adv_usd is None and unknown_prof.spread_bps is None
+
+    md.set_custom_profile("NEWIPO", price=50.0, beta=1.6, atr_14=2.5, adv_usd=300_000_000, spread_bps=3.0)
+    custom_prof = md.get_profile("NEWIPO")
+    assert custom_prof.price == 50.0 and custom_prof.beta == 1.6 and custom_prof.data_sources["beta"] == "custom"
+
+    # 4. 一檔有 Beta (75% 市值)、一檔缺 Beta (25% 市值 > 20%) -> 涵蓋率 75%，壓力測試回傳雙緩衝率且標示資料不足
+    p_known = Position(
+        symbol="SPY", asset_class=AssetClass.STK, quantity=150, avg_cost=500.0, market_price=500.0,  # $75,000
+        beta=1.0, beta_source="demo", beta_conservative=1.0, atr_14=5.0, adv_usd=20e9, spread_bps=0.5,
+    )
+    p_miss = Position(
+        symbol="IPO1", asset_class=AssetClass.STK, quantity=250, avg_cost=100.0, market_price=100.0,  # $25,000 (25%)
+        beta=1.0, beta_source="missing", beta_conservative=2.6, atr_14=None, adv_usd=None, spread_bps=None,
+    )
+    ccy = [CurrencyBalance(currency="USD", cash_balance=-30_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    s_mix = compute_account_summary_from_holdings("DU1", "Mix", False, [p_known, p_miss], ccy)
+    assert s_mix.beta_coverage_pct == pytest.approx(75.0, abs=0.1)
+    # Beta 槓桿只算已知 Beta 的 SPY ($75,000 * 1.0 / $70,000 = 1.07x)
+    assert s_mix.beta_weighted_leverage == pytest.approx(75_000.0 / 70_000.0, abs=0.02)
+
+    fb_mix = FakeLiveBroker("DU1", s_mix, [p_known, p_miss], ccy)
+    rep_mix = PortfolioStressTester().run_stress_test(fb_mix)
+    assert rep_mix.data_insufficient is True
+    shock_row = rep_mix.scenarios[2]  # SPY -10%
+    assert shock_row.cushion_pct_conservative is not None and shock_row.cushion_pct_neutral is not None
+    assert shock_row.cushion_pct_conservative < shock_row.cushion_pct_neutral
+    assert shock_row.projected_cushion_pct == shock_row.cushion_pct_conservative
+
+    # 若缺 Beta 部位僅占 10% (<= 20%) -> data_insufficient 為 False
+    p_miss_small = p_miss.model_copy(update={"quantity": 80})  # $8,000 / $83,000 = 9.6%
+    s_small = compute_account_summary_from_holdings("DU1", "MixSmall", False, [p_known, p_miss_small], ccy)
+    rep_small = PortfolioStressTester().run_stress_test(FakeLiveBroker("DU1", s_small, [p_known, p_miss_small], ccy))
+    assert rep_small.data_insufficient is False
+
+
+# ======================================================================
+# 第 5 項 + 補充 A 測試：缺匯率不補預設值、未填折減率不假算 5%、負淨值不扭曲
+# ======================================================================
+def test_item5_missing_fx_and_haircut_not_fabricated_and_negative_nlv() -> None:
+    ccy_list = [
+        CurrencyBalance(currency="USD", cash_balance=-20_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=None, credit_apr=None, param_source="ibkr"),
+        # TWD 沒有 ExchangeRate -> fx_rate_to_usd=None
+        CurrencyBalance(currency="TWD", cash_balance=500_000.0, fx_rate_to_usd=None, collateral_haircut=None, borrow_apr=None, credit_apr=None, param_source="missing"),
+        # EUR 有匯率但未設定折減率與利率 -> collateral_haircut=None
+        CurrencyBalance(currency="EUR", cash_balance=10_000.0, fx_rate_to_usd=1.05, collateral_haircut=None, borrow_apr=None, credit_apr=None, param_source="ibkr"),
+    ]
+    assert ccy_list[1].usd_equivalent is None
+    s = compute_account_summary_from_holdings("DUR394714", "LiveFX", True, [], ccy_list)
+    fb = FakeLiveBroker("DUR394714", s, [], ccy_list)
+    fx_rep = FxLiquidityManager().analyze(fb)
+
+    assert "TWD" in fx_rep.missing_fx_rates
+    assert fx_rep.total_haircut_loss_usd is None
+    assert fx_rep.estimated_annual_net_interest_usd is None
+    twd_row = next(r for r in fx_rep.currency_breakdown if r["currency"] == "TWD")
+    assert twd_row["usd_equivalent"] is None
+
+    # 補充 A：帳戶淨值為負數時，cushion 為 -1.0 (-100%)，不被 max(nlv, 1.0) 扭曲
+    neg_ccy = [CurrencyBalance(currency="USD", cash_balance=-50_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    neg_pos = [Position(symbol="SPY", asset_class=AssetClass.STK, quantity=50, avg_cost=600.0, market_price=500.0)]  # +$25,000 -> NLV = -$25,000
+    neg_sum = compute_account_summary_from_holdings("DU_NEG", "Neg", False, neg_pos, neg_ccy)
+    assert neg_sum.net_liquidation == -25_000.0
+    assert neg_sum.cushion == -1.0

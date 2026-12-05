@@ -2,9 +2,26 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import Enum
 from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
+
+
+# 資料來源代碼 → 畫面顯示名稱（每個風險數字都要標明來源，拿不到就是 missing，不給預設值）
+SOURCE_LABELS: Dict[str, str] = {
+    "ibkr": "IBKR",
+    "yahoo": "Yahoo 計算",
+    "demo": "示範資料",
+    "custom": "自訂",
+    "assumption": "假設值",
+    "missing": "缺資料",
+    "not_applicable": "不適用",
+}
+
+
+def source_label(code: Optional[str]) -> str:
+    return SOURCE_LABELS.get(code or "missing", code or "缺資料")
 
 
 class AssetClass(str, Enum):
@@ -27,36 +44,97 @@ class RiskVerdict(str, Enum):
     PASS = "PASS"          # 綠燈：通過風控守門員審核
     WARNING = "WARNING"    # 黃燈：觸及警戒閾值，建議縮減部位或強制附帶停損
     REJECT = "REJECT"      # 紅燈：嚴重威脅超額流動性或觸發強平風險，拒絕放行
+    UNAVAILABLE = "UNAVAILABLE"  # 灰燈：資料不足（無報價或報價過期），無法審查
+
+
+class Quote(BaseModel):
+    """單一標的報價快照。received_at 是本程式收到的時間，不是交易所成交時間。"""
+    symbol: str
+    last: Optional[float] = None
+    bid: Optional[float] = None
+    ask: Optional[float] = None
+    close: Optional[float] = None
+    source: str = Field("demo", description="ibkr / yahoo / demo / custom")
+    market_data_type: Optional[int] = Field(
+        None, description="IBKR 報價類型：1=即時、2=凍結(休市)、3=延遲、4=延遲凍結；非 IBKR 來源為 None"
+    )
+    in_trading_hours: Optional[bool] = Field(None, description="依 IBKR liquidHours 判斷是否在交易時段；未知為 None")
+    received_at: datetime
+
+    def age_seconds(self, now: datetime) -> float:
+        return max(0.0, (now - self.received_at).total_seconds())
+
+    @property
+    def reference_price(self) -> Optional[float]:
+        if self.last is not None:
+            return self.last
+        if self.bid is not None and self.ask is not None:
+            return (self.bid + self.ask) / 2.0
+        return self.close
+
+    @property
+    def spread_bps(self) -> Optional[float]:
+        if self.bid is None or self.ask is None or self.ask < self.bid:
+            return None
+        mid = (self.bid + self.ask) / 2.0
+        if mid <= 0:
+            return None
+        return (self.ask - self.bid) / mid * 10_000.0
+
+    @property
+    def type_label(self) -> str:
+        if self.source != "ibkr":
+            return source_label(self.source)
+        return {1: "IBKR 即時", 2: "IBKR 凍結（休市）", 3: "IBKR 延遲", 4: "IBKR 延遲凍結"}.get(
+            self.market_data_type or 0, "IBKR（類型未知）"
+        )
 
 
 class CurrencyBalance(BaseModel):
     """IBKR 多幣別現金餘額明細（例如正 TWD/JPY 抵押、負 USD 融資借款）"""
     currency: str = Field(..., description="幣別代碼，例如 USD, TWD, JPY, EUR")
     cash_balance: float = Field(..., description="該幣別帳面現金餘額（負數代表向 IB 融資借入該幣別）")
-    fx_rate_to_usd: float = Field(..., description="1 單位該幣別折合多少 USD（例如 USD=1.0, TWD=0.0308, JPY=0.0066, EUR=1.08）")
-    collateral_haircut: float = Field(0.05, description="非基準幣別作為跨幣別保證金抵押時的折扣率 (Haircut)，USD 為 0.0")
-    borrow_apr: float = Field(0.063, description="該幣別負餘額融資年化利率 (IBKR Benchmark + Spread)")
-    credit_apr: float = Field(0.038, description="該幣別正餘額閒置計息年化利率")
+    fx_rate_to_usd: Optional[float] = Field(
+        None, description="1 單位該幣別折合多少 USD；真實模式若 IBKR 未回傳 ExchangeRate 則為 None（不給寫死備援）"
+    )
+    collateral_haircut: Optional[float] = Field(
+        None, description="非基準幣別作為跨幣別保證金抵押時的折扣率 (Haircut)，USD 為 0.0；未設定時為 None"
+    )
+    borrow_apr: Optional[float] = Field(
+        None, description="該幣別負餘額融資年化利率；未設定時為 None"
+    )
+    credit_apr: Optional[float] = Field(
+        None, description="該幣別正餘額閒置計息年化利率；未設定時為 None"
+    )
+    param_source: str = Field("demo", description="匯率與利率參數來源：ibkr / demo / custom / missing")
 
     @property
-    def usd_equivalent(self) -> float:
+    def usd_equivalent(self) -> Optional[float]:
+        if self.fx_rate_to_usd is None:
+            return None
         return self.cash_balance * self.fx_rate_to_usd
 
     @property
-    def effective_collateral_usd(self) -> float:
+    def effective_collateral_usd(self) -> Optional[float]:
         """扣除跨幣別抵押折扣 (Haircut) 後對保證金的有效貢獻值"""
         val = self.usd_equivalent
+        if val is None:
+            return None
         if val > 0 and self.currency != "USD":
+            if self.collateral_haircut is None:
+                return None
             return val * (1.0 - self.collateral_haircut)
         return val
 
     @property
-    def annual_interest_usd(self) -> float:
-        """年化利息收支預估（負數代表每年需支付給 IB 的融資利息拖累）"""
+    def annual_interest_usd(self) -> Optional[float]:
+        """年化利息收支預估（負數代表每年需支付給 IB 的融資利息拖累）；未設定利率時回傳 None"""
         val = self.usd_equivalent
+        if val is None:
+            return None
         if val < 0:
-            return val * self.borrow_apr
-        return val * self.credit_apr
+            return (val * self.borrow_apr) if self.borrow_apr is not None else None
+        return (val * self.credit_apr) if self.credit_apr is not None else None
 
 
 class Position(BaseModel):
@@ -67,13 +145,28 @@ class Position(BaseModel):
     quantity: float = Field(..., description="持倉數量（正數做多、負數做空；FX 為基準貨幣單位數）")
     avg_cost: float = Field(..., description="平均成本價")
     market_price: float = Field(..., description="最新市價")
-    beta: float = Field(1.0, description="相對 S&P 500 (SPY) 之風險係數 Beta")
-    atr_14: float = Field(..., description="14 日平均真實波幅 (ATR)，衡量波動風險而非漲跌加速度")
-    adv_usd: float = Field(..., description="20 日平均日成交金額 (USD)，衡量市場流動性深度")
-    spread_bps: float = Field(2.0, description="買賣價差基點 (bps)，衡量即時變現滑價成本")
-    init_margin_rate: float = Field(0.25, description="IB 初始保證金率（高波動股或集中持倉可能動態調高至 0.35~0.50）")
-    maint_margin_rate: float = Field(0.25, description="IB 維持保證金率（美股 Reg-T 標準多頭 25%，空頭 30%，FX 約 2%~5%）")
+    beta: float = Field(1.0, description="計算用 Beta（缺資料時為中性值 1.0，並以 beta_source='missing' 標示）")
+    beta_source: str = Field("demo", description="Beta 來源：demo / yahoo / ibkr / custom / assumption / missing / not_applicable")
+    beta_conservative: Optional[float] = Field(
+        None, description="缺 Beta 時的保守值：波動度比上界 σ_i/σ_SPY，資料不足 20 天時改用使用者自訂保守值"
+    )
+    atr_14: Optional[float] = Field(None, description="14 日 ATR（14 日真實波幅的簡單平均，非 Wilder 平滑）；缺資料為 None")
+    adv_usd: Optional[float] = Field(None, description="20 日平均日成交金額 (USD)；缺資料為 None")
+    spread_bps: Optional[float] = Field(None, description="買賣價差基點 (bps)；缺資料為 None")
+    init_margin_rate: float = Field(0.25, description="假設初始保證金率（IBKR 沒有單檔 API，一律標為假設值）")
+    maint_margin_rate: float = Field(0.25, description="假設維持保證金率（IBKR 沒有單檔 API，一律標為假設值）")
     stop_loss_price: Optional[float] = Field(None, description="目前已掛設的保護性停損價（None 代表裸奔無停損）")
+    data_sources: Dict[str, str] = Field(default_factory=dict, description="各欄位資料來源代碼")
+
+    def beta_for(self, conservative: bool) -> float:
+        """中性情境用 beta；保守情境下，缺 Beta 的持倉改用保守值。"""
+        if conservative and self.beta_source == "missing" and self.beta_conservative is not None:
+            return self.beta_conservative
+        return self.beta
+
+    @property
+    def has_beta(self) -> bool:
+        return self.beta_source != "missing"
 
     @property
     def market_value_usd(self) -> float:
@@ -107,9 +200,9 @@ class Position(BaseModel):
         return self.abs_notional_usd * self.maint_margin_rate
 
     @property
-    def atr_pct(self) -> float:
-        if self.market_price <= 0:
-            return 0.0
+    def atr_pct(self) -> Optional[float]:
+        if self.market_price <= 0 or self.atr_14 is None:
+            return None
         return (self.atr_14 / self.market_price) * 100.0
 
 
@@ -130,11 +223,30 @@ class AccountSummary(BaseModel):
     sma: float = Field(..., description="特殊備忘錄帳戶 (Reg-T 隔夜維持緩衝，美東 16:00 不可為負)")
     buying_power: float = Field(..., description="購買力")
     cushion: float = Field(..., description="IB 風險緩衝率 = ExcessLiquidity / NetLiquidation")
-    effective_margin_ratio_pct: float = Field(..., description="等效維持率 (%) = NetLiquidation / MaintMarginReq * 100 (無部位時為 999.0)")
+    effective_margin_ratio_pct: float = Field(
+        ..., description="本專案自訂等效維持率 (%) = EquityWithLoan / MaintMarginReq * 100（與 IBKR 官方 ELV - MMR 分子一致；無部位時為 999.0）"
+    )
     gross_leverage: float = Field(..., description="原始總槓桿倍數 = GrossPositionValue / NetLiquidation")
     beta_weighted_leverage: float = Field(..., description="風險係數調整後槓桿 (Beta-Weighted Leverage)")
-    distance_to_liquidation_pct: float = Field(..., description="距離強制平倉可承受之大盤 (SPY) 跌幅百分比")
+    distance_to_liquidation_pct: float = Field(..., description="距離強制平倉可承受之大盤 (SPY) 跌幅百分比（缺 Beta 的持倉以保守值計算）")
     unprotected_positions_count: int = Field(0, description="未設定停損價的裸奔持倉檔數")
+    # 第 4 項：官方值與估計值並列，不再反推各持倉保證金率
+    maint_margin_source: str = Field("demo", description="maint_margin_req 的來源：ibkr（官方）/ demo（模擬計算）/ missing")
+    est_maint_margin_sum: Optional[float] = Field(None, description="各持倉以假設保證金率估計的維持保證金加總")
+    # 第 3 項：Beta 涵蓋率
+    beta_coverage_pct: float = Field(100.0, description="有 Beta 的股票市值 ÷ 股票總市值 (%)")
+    beta_missing_symbols: List[str] = Field(default_factory=list)
+    # 補充 A 與實盤帳號保護：記錄官方核心欄位是否齊全，以及是否為模擬帳號 (D 開頭)
+    official_data_complete: bool = Field(True, description="真實模式下 IBKR 官方核心欄位是否完整回傳")
+    missing_official_tags: List[str] = Field(default_factory=list)
+    is_paper_account: bool = Field(True, description="帳號是否為 D 開頭之模擬帳戶")
+    real_trading_blocked: bool = Field(False, description="若為非 D 開頭真實帳戶且未開啟 ALLOW_REAL_TRADING，則鎖定所有送單功能")
+
+    @property
+    def maint_margin_gap(self) -> Optional[float]:
+        if self.est_maint_margin_sum is None:
+            return None
+        return self.maint_margin_req - self.est_maint_margin_sum
 
 
 class OrderProposal(BaseModel):
@@ -147,6 +259,8 @@ class OrderProposal(BaseModel):
     limit_price: Optional[float] = None
     stop_loss_price: Optional[float] = None
     rationale: str = ""
+    quote_received_at: Optional[datetime] = Field(None, description="建立委託時所用報價的收到時間（核准時超過 60 秒需重新審查）")
+    quote_source: Optional[str] = None
 
 
 class PreTradeCheckResult(BaseModel):
@@ -154,14 +268,21 @@ class PreTradeCheckResult(BaseModel):
     proposal: OrderProposal
     verdict: RiskVerdict
     verdict_title: str
-    reference_price: float
+    reference_price: Optional[float]
     order_notional_usd: float
-    # 標的風險與市場流動性指標
-    symbol_beta: float
-    symbol_atr_14: float
-    symbol_atr_pct: float
-    adv_participation_pct: float = Field(..., description="委託金額佔 20 日均成交額百分比")
-    estimated_slippage_bps: float
+    # 報價與送單閘門（第 2 項）
+    quote_label: str = ""
+    quote_age_seconds: Optional[float] = None
+    quote_warning: str = ""
+    submit_allowed: bool = True
+    submit_block_reason: str = ""
+    data_sources: Dict[str, str] = Field(default_factory=dict)
+    # 標的風險與市場流動性指標（缺資料為 None，畫面顯示「無法評估」）
+    symbol_beta: Optional[float]
+    symbol_atr_14: Optional[float]
+    symbol_atr_pct: Optional[float]
+    adv_participation_pct: Optional[float] = Field(..., description="委託金額佔 20 日均成交額百分比")
+    estimated_slippage_bps: Optional[float]
     market_liquidity_grade: str = Field(..., description="A (極佳) / B (良好) / C (偏薄) / D (枯竭危險)")
     # 下單前後帳戶流動性變化
     pre_excess_liquidity: float
@@ -178,10 +299,10 @@ class PreTradeCheckResult(BaseModel):
     post_beta_leverage: float
     post_distance_to_liq_pct: float
     # 停損風險與修正建議
-    suggested_stop_loss: float
-    stop_loss_risk_usd: float = Field(..., description="若觸發停損單，對帳戶 NLV 的單筆折損金額")
-    stop_loss_risk_pct_nlv: float = Field(..., description="單筆停損佔總淨值 NLV 百分比（實務建議 <= 1.5%~2.0%）")
-    max_safe_quantity: float = Field(..., description="維持 Cushion >= 15% 且單筆風險 <= 2% NLV 的最大安全數量")
+    suggested_stop_loss: Optional[float]
+    stop_loss_risk_usd: Optional[float] = Field(..., description="若觸發停損單，對帳戶 NLV 的單筆折損金額")
+    stop_loss_risk_pct_nlv: Optional[float] = Field(..., description="單筆停損佔總淨值 NLV 百分比（實務建議 <= 1.5%~2.0%）")
+    max_safe_quantity: Optional[float] = Field(..., description="維持 Cushion >= 15% 且單筆風險 <= 2% NLV 的最大安全數量；缺停損距離時為 None")
     reasons: List[str] = Field(default_factory=list)
     recommendations: List[str] = Field(default_factory=list)
 
@@ -206,7 +327,7 @@ class GridSimulationResult(BaseModel):
     symbol: str
     current_price: float
     atr_14: float
-    beta: float
+    beta: Optional[float]
     upper_price: float
     lower_price: float
     stop_loss_price: float
@@ -246,6 +367,11 @@ class StressScenarioRow(BaseModel):
     projected_margin_ratio_pct: float
     status: RiskVerdict
     status_detail: str = ""
+    # 第 4 項：壓力 MMR = max(官方 + 估計變化量, 官方 × 估計比例)；校正係數 = 壓力 MMR ÷ 純估計壓力 MMR
+    margin_calibration_factor: float = 1.0
+    # 第 3 項：有持倉缺 Beta 時，分別以中性值 1.0 與保守值計算，判定取較差者
+    cushion_pct_neutral: Optional[float] = None
+    cushion_pct_conservative: Optional[float] = None
 
 
 class DeleveragingAction(BaseModel):
@@ -272,19 +398,25 @@ class StressTestReport(BaseModel):
     post_plan_excess_liquidity: float
     post_plan_cushion_pct: float
     summary_notes: List[str]
+    beta_missing_symbols: List[str] = Field(default_factory=list)
+    beta_uncovered_pct: float = 0.0
+    data_insufficient: bool = Field(False, description="缺 Beta 市值占比超過門檻（預設 20%）時，結果僅供參考")
 
 
 class FxExposureReport(BaseModel):
     """模組 4：外匯保證金與跨幣別資金水位報告"""
     total_positive_collateral_usd: float
-    total_haircut_loss_usd: float
+    total_haircut_loss_usd: Optional[float] = None
     negative_usd_loan: float
-    estimated_annual_net_interest_usd: float
-    annual_interest_drag_pct_nlv: float
+    estimated_annual_net_interest_usd: Optional[float] = None
+    annual_interest_drag_pct_nlv: Optional[float] = None
     fx_positions_notional_usd: float
     fx_effective_leverage: float
     dual_shock_excess_liquidity: float = Field(..., description="股匯雙殺情境（非美貨幣貶值 8% + 美股下跌 8%）下之超額流動性")
     dual_shock_cushion_pct: float
     verdict: RiskVerdict
     conversion_recommendations: List[str]
-    currency_breakdown: List[Dict[str, float | str]]
+    currency_breakdown: List[Dict[str, Optional[float] | str]]
+    missing_fx_rates: List[str] = Field(default_factory=list)
+    haircut_configured: bool = True
+    interest_configured: bool = True

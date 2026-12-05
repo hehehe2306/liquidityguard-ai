@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import math
 import threading
 from typing import Any, Coroutine, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
-from core.broker_base import BrokerAdapter
+from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
+from core.ib_mock_adapter import compute_beta_leverage_and_coverage
 from core.market_data import MarketDataProvider
 from core.models import (
     AccountSummary,
@@ -16,14 +20,108 @@ from core.models import (
     OrderSide,
     OrderType,
     Position,
+    Quote,
 )
+
+_IB_TZ_ALIASES: Dict[str, str] = {
+    "EST5EDT": "America/New_York",
+    "US/EASTERN": "America/New_York",
+    "EST": "America/New_York",
+    "CST6CDT": "America/Chicago",
+    "US/CENTRAL": "America/Chicago",
+    "PST8PDT": "America/Los_Angeles",
+    "US/PACIFIC": "America/Los_Angeles",
+    "GMT": "UTC",
+    "UTC": "UTC",
+}
+
+REQUIRED_OFFICIAL_IB_TAGS: Tuple[str, ...] = (
+    "NetLiquidation",
+    "EquityWithLoanValue",
+    "InitMarginReq",
+    "MaintMarginReq",
+    "AvailableFunds",
+    "ExcessLiquidity",
+)
+
+
+def _resolve_tz(tz_id: Optional[str]) -> ZoneInfo:
+    if not tz_id:
+        return ZoneInfo("America/New_York")
+    cleaned = tz_id.strip()
+    mapped = _IB_TZ_ALIASES.get(cleaned.upper(), cleaned)
+    try:
+        return ZoneInfo(mapped)
+    except Exception:
+        return ZoneInfo("America/New_York")
+
+
+def parse_ib_liquid_hours(
+    liquid_hours: Optional[str],
+    tz_id: Optional[str],
+    now_utc: datetime,
+) -> Optional[bool]:
+    """
+    解析 IBKR ContractDetails.liquidHours 字串，判斷 now_utc 是否落在正常交易時段內。
+    支援格式：
+      - "20261204:0930-20261204:1600;20261205:CLOSED"
+      - "20261204:0930-1600;20261205:CLOSED"
+    若字串為空或無法解析則回傳 None。
+    """
+    if not liquid_hours or not liquid_hours.strip():
+        return None
+
+    tz = _resolve_tz(tz_id)
+    aware_utc = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    local_now = aware_utc.astimezone(tz)
+
+    parsed_any = False
+    for raw_seg in liquid_hours.split(";"):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if ":CLOSED" in seg.upper():
+            parsed_any = True
+            continue
+        if "-" not in seg or ":" not in seg:
+            continue
+        left, right = seg.split("-", 1)
+        try:
+            d1_str, t1_str = left.strip().split(":", 1)
+            if ":" in right:
+                d2_str, t2_str = right.strip().split(":", 1)
+            else:
+                d2_str, t2_str = d1_str, right.strip()
+            start_dt = datetime.strptime(f"{d1_str}{t1_str[:4]}", "%Y%m%d%H%M").replace(tzinfo=tz)
+            end_dt = datetime.strptime(f"{d2_str}{t2_str[:4]}", "%Y%m%d%H%M").replace(tzinfo=tz)
+            parsed_any = True
+            if start_dt <= local_now <= end_dt:
+                return True
+        except Exception:
+            continue
+
+    return False if parsed_any else None
+
+
+def _clean_tick_price(val: Any) -> Optional[float]:
+    """過濾 IBKR 無報價時回傳之 nan、0 或 -1.0。"""
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f) or f <= 0.0:
+        return None
+    return round(f, 5)
 
 
 class LiveIBAdapter(BrokerAdapter):
     """
     真實串接盈透證券 TWS 或 IB Gateway（預設 Paper Trading Port 7497）。
-    內建獨立常駐背景 Event Loop 執行緒，完美相容 Streamlit 多執行緒 Rerun 模型，
-    並訂閱 reqAccountUpdatesAsync 以同步真實持倉即時市價 (portfolio)、多幣別現金與官方 whatIfOrderAsync 試算！
+    - 嚴格保留 IBKR 官方帳戶數值，不反推縮放單檔保證金率、不偷偷補寫死匯率或購買力。
+    - 透過 reqMarketDataType(4) + reqTickersAsync + ContractDetails.liquidHours 檢查報價類型與交易時段。
+    - 非 D 開頭之真實帳戶預設鎖定所有下單與換匯功能。
     """
 
     def __init__(
@@ -40,6 +138,8 @@ class LiveIBAdapter(BrokerAdapter):
         self._ib = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        self._account_id: str = ""
+        self._contract_hours_cache: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
 
     def _ensure_bg_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is not None and self._loop.is_running():
@@ -66,7 +166,7 @@ class LiveIBAdapter(BrokerAdapter):
             from ib_async import IB  # type: ignore
 
             if self.is_connected:
-                return True, f"已連線至 IBKR ({self.host}:{self.port})"
+                return True, f"已連線至 IBKR ({self.host}:{self.port}) 帳號：{self._account_id}"
 
             async def _do_connect() -> str:
                 self._ib = IB()
@@ -76,11 +176,15 @@ class LiveIBAdapter(BrokerAdapter):
                     clientId=self.client_id,
                     timeout=8.0,
                 )
+                # 設定為 4 (Delayed-Frozen)：有訂閱且開盤自動給 1(即時)，休市給 2(凍結)，無訂閱開盤給 3(延遲)，休市給 4(延遲凍結)
+                self._ib.reqMarketDataType(4)
                 accounts = self._ib.managedAccounts()
                 return accounts[0] if accounts else "Unknown"
 
             acct_str = self._run_coro(_do_connect(), timeout=10.0)
-            return True, f"成功連線至 IBKR TWS/Gateway！帳號：{acct_str}"
+            self._account_id = acct_str
+            acct_tag = "模擬帳戶 (Paper)" if is_paper_account_id(acct_str) else "真實帳戶 (送單已自動鎖定)"
+            return True, f"成功連線至 IBKR TWS/Gateway！帳號：{acct_str} [{acct_tag}]"
         except Exception as exc:
             self._ib = None
             err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -100,10 +204,16 @@ class LiveIBAdapter(BrokerAdapter):
             except Exception:
                 pass
         self._ib = None
+        self._account_id = ""
+        self._contract_hours_cache.clear()
 
     @property
     def is_connected(self) -> bool:
         return bool(self._ib is not None and self._ib.isConnected())
+
+    @property
+    def current_account_id(self) -> str:
+        return self._account_id
 
     def _build_contract(self, symbol: str, asset_class: AssetClass):
         from ib_async import Forex, Stock  # type: ignore
@@ -125,12 +235,61 @@ class LiveIBAdapter(BrokerAdapter):
             return StopOrder(action, qty, proposal.limit_price)
         return MarketOrder(action, qty)
 
+    def get_quote(self, symbol: str) -> Optional[Quote]:
+        """從 IBKR 取得單一標的報價、報價類型 (1~4) 與交易時段狀態；received_at 記本程式收到時間。"""
+        if not self.is_connected:
+            return None
+        sym = symbol.strip().upper().replace("/", ".")
+        ac = AssetClass.CASH if ("." in sym and len(sym) == 7) else AssetClass.STK
+
+        try:
+            async def _fetch_q():
+                contract = self._build_contract(sym, ac)
+                await self._ib.qualifyContractsAsync(contract)
+
+                if sym not in self._contract_hours_cache:
+                    details = await self._ib.reqContractDetailsAsync(contract)
+                    if details:
+                        cd = details[0]
+                        liq_h = getattr(cd, "liquidHours", None) or getattr(cd, "tradingHours", None)
+                        tz_id = getattr(cd, "timeZoneId", None)
+                        self._contract_hours_cache[sym] = (liq_h, tz_id)
+                    else:
+                        self._contract_hours_cache[sym] = (None, None)
+
+                self._ib.reqMarketDataType(4)
+                tickers = await self._ib.reqTickersAsync(contract)
+                return tickers[0] if tickers else None
+
+            ticker = self._run_coro(_fetch_q(), timeout=7.0)
+            now_utc = datetime.now(timezone.utc)
+            if ticker is None:
+                return None
+
+            liq_h, tz_id = self._contract_hours_cache.get(sym, (None, None))
+            in_hours = parse_ib_liquid_hours(liq_h, tz_id, now_utc)
+            mdt = getattr(ticker, "marketDataType", None)
+            mdt_int = int(mdt) if mdt in (1, 2, 3, 4) else None
+
+            return Quote(
+                symbol=sym,
+                last=_clean_tick_price(getattr(ticker, "last", None)),
+                bid=_clean_tick_price(getattr(ticker, "bid", None)),
+                ask=_clean_tick_price(getattr(ticker, "ask", None)),
+                close=_clean_tick_price(getattr(ticker, "close", None)),
+                source="ibkr",
+                market_data_type=mdt_int,
+                in_trading_hours=in_hours,
+                received_at=now_utc,
+            )
+        except Exception:
+            return None
+
     def get_positions(self) -> List[Position]:
         if not self.is_connected:
             raise RuntimeError("IBKR 尚未連線")
 
         async def _fetch_pos():
-            # 優先使用 portfolio() 取得 TWS 即時報價 (marketPrice) 與實際市值 (marketValue)
             port_items = self._ib.portfolio()
             raw_pos = self._ib.positions()
             open_trades = self._ib.openTrades()
@@ -163,10 +322,18 @@ class LiveIBAdapter(BrokerAdapter):
                 else:
                     ac = AssetClass.STK
                 prof = self.market_data.get_profile(sym)
-                live_px = float(item.marketPrice) if float(item.marketPrice) > 0 else prof.price
-                self.market_data.update_override_price(sym, round(live_px, 4))
+                ib_px = _clean_tick_price(getattr(item, "marketPrice", None))
+                # 不再將價格寫回 market_data 共用快取，亦不偷偷回退至寫死示範價
+                sources = dict(prof.data_sources)
+                if ib_px is not None:
+                    px_val = round(ib_px, 4)
+                    sources["price"] = "ibkr"
+                elif prof.price is not None and sources.get("price") == "custom":
+                    px_val = round(prof.price, 4)
+                else:
+                    px_val = 0.0
+                    sources["price"] = "missing"
 
-                # 若 TWS 有提供該標的實際維持保證金率則保留預設，否則使用資產風險庫保證金率
                 result.append(
                     Position(
                         symbol=sym,
@@ -174,14 +341,17 @@ class LiveIBAdapter(BrokerAdapter):
                         currency=item.contract.currency or "USD",
                         quantity=qty,
                         avg_cost=float(item.averageCost),
-                        market_price=round(live_px, 4),
-                        beta=prof.beta,
+                        market_price=px_val,
+                        beta=prof.effective_beta_neutral,
+                        beta_source=prof.beta_source,
+                        beta_conservative=prof.beta_conservative,
                         atr_14=prof.atr_14,
                         adv_usd=prof.adv_usd,
                         spread_bps=prof.spread_bps,
                         init_margin_rate=prof.init_margin_rate,
                         maint_margin_rate=prof.maint_margin_rate,
                         stop_loss_price=stop_map.get(item.contract.symbol),
+                        data_sources=sources,
                     )
                 )
             return result
@@ -197,6 +367,13 @@ class LiveIBAdapter(BrokerAdapter):
             else:
                 ac = AssetClass.STK
             prof = self.market_data.get_profile(sym)
+            sources = dict(prof.data_sources)
+            if prof.price is not None and sources.get("price") == "custom":
+                px_val = prof.price
+            else:
+                px_val = 0.0
+                sources["price"] = "missing"
+
             result.append(
                 Position(
                     symbol=sym,
@@ -204,14 +381,17 @@ class LiveIBAdapter(BrokerAdapter):
                     currency=rp.contract.currency or "USD",
                     quantity=float(rp.position),
                     avg_cost=float(rp.avgCost),
-                    market_price=prof.price,
-                    beta=prof.beta,
+                    market_price=px_val,
+                    beta=prof.effective_beta_neutral,
+                    beta_source=prof.beta_source,
+                    beta_conservative=prof.beta_conservative,
                     atr_14=prof.atr_14,
                     adv_usd=prof.adv_usd,
                     spread_bps=prof.spread_bps,
                     init_margin_rate=prof.init_margin_rate,
                     maint_margin_rate=prof.maint_margin_rate,
                     stop_loss_price=stop_map.get(rp.contract.symbol),
+                    data_sources=sources,
                 )
             )
         return result
@@ -227,23 +407,24 @@ class LiveIBAdapter(BrokerAdapter):
 
         vals, summary_vals = self._run_coro(_fetch_vals(), timeout=8.0)
         cash_by_ccy: Dict[str, float] = {}
-        fx_rates: Dict[str, float] = {"USD": 1.0, "TWD": 0.0308, "JPY": 0.00658, "EUR": 1.058, "HKD": 0.1285}
+        # 第 5 項：刪掉 TWD=0.0308 等寫死匯率備援；僅 USD=1.0 固定，其餘必須由 IBKR ExchangeRate 或使用者自訂提供
+        fx_rates: Dict[str, float] = {"USD": 1.0}
 
         for v in vals:
             if v.tag in ("CashBalance", "TotalCashBalance") and v.currency not in ("BASE", ""):
                 try:
-                    # 優先採用 CashBalance
                     if v.tag == "CashBalance" or v.currency not in cash_by_ccy:
                         cash_by_ccy[v.currency] = float(v.value)
                 except ValueError:
                     pass
             elif v.tag == "ExchangeRate" and v.currency not in ("BASE", "USD", ""):
                 try:
-                    fx_rates[v.currency] = float(v.value)
+                    rate_val = float(v.value)
+                    if rate_val > 0:
+                        fx_rates[v.currency] = rate_val
                 except ValueError:
                     pass
 
-        # 若 accountValues 尚未回傳分幣別明細，從 accountSummary 的 TotalCashValue 保底讀取
         if not cash_by_ccy:
             for sv in summary_vals:
                 if sv.tag == "TotalCashValue" and sv.currency in ("USD", "BASE"):
@@ -257,15 +438,39 @@ class LiveIBAdapter(BrokerAdapter):
         if not cash_by_ccy:
             cash_by_ccy["USD"] = 0.0
 
-        return [
-            CurrencyBalance(
-                currency=ccy,
-                cash_balance=amt,
-                fx_rate_to_usd=fx_rates.get(ccy, 1.0),
-                collateral_haircut=0.0 if ccy == "USD" else 0.05,
+        balances: List[CurrencyBalance] = []
+        for ccy, amt in cash_by_ccy.items():
+            custom_fx = self.market_data.get_custom_fx_params(ccy)
+            ib_rate = fx_rates.get(ccy)
+            rate_to_usd = custom_fx.get("fx_rate_to_usd") if custom_fx.get("fx_rate_to_usd") is not None else ib_rate
+
+            # 第 5 項：真實模式下非 USD 的折減率 (Haircut) 與融資/存款利率不填預設值，除非使用者在自訂區設定
+            if ccy == "USD":
+                haircut = 0.0
+            else:
+                haircut = custom_fx.get("collateral_haircut")
+            borrow_apr = custom_fx.get("borrow_apr")
+            credit_apr = custom_fx.get("credit_apr")
+
+            if custom_fx:
+                p_src = "custom"
+            elif rate_to_usd is not None:
+                p_src = "ibkr"
+            else:
+                p_src = "missing"
+
+            balances.append(
+                CurrencyBalance(
+                    currency=ccy,
+                    cash_balance=amt,
+                    fx_rate_to_usd=rate_to_usd,
+                    collateral_haircut=haircut,
+                    borrow_apr=borrow_apr,
+                    credit_apr=credit_apr,
+                    param_source=p_src,
+                )
             )
-            for ccy, amt in cash_by_ccy.items()
-        ]
+        return balances
 
     def get_account_summary(self) -> AccountSummary:
         if not self.is_connected:
@@ -277,9 +482,9 @@ class LiveIBAdapter(BrokerAdapter):
             return vals, (accts[0] if accts else "IBKR_LIVE")
 
         vals, acct_id = self._run_coro(_fetch_summary(), timeout=8.0)
+        self._account_id = acct_id
         tag_map: Dict[str, float] = {}
 
-        # 優先讀取 USD 計價標籤，若僅有 BASE 則以 BASE 補齊
         for item in vals:
             if item.currency == "BASE" and item.tag not in tag_map:
                 try:
@@ -293,39 +498,55 @@ class LiveIBAdapter(BrokerAdapter):
                 except ValueError:
                     continue
 
+        # 補充 A：檢查核心官方欄位是否完整回傳，絕不默默拿估計值冒充官方數字，也不以 max(nlv, 1.0) 掩蓋負淨值
+        missing_tags = [t for t in REQUIRED_OFFICIAL_IB_TAGS if t not in tag_map]
+        official_complete = len(missing_tags) == 0
+
         positions = self.get_positions()
-        nlv = max(tag_map.get("NetLiquidation", 1.0), 1.0)
-        elv = tag_map.get("EquityWithLoanValue", nlv)
+        est_mmr_sum = sum(p.maint_margin_req_usd for p in positions)
+
+        nlv = tag_map.get("NetLiquidation", 0.0)
+        elv = tag_map.get("EquityWithLoanValue", 0.0)
         total_cash = tag_map.get("TotalCashValue", 0.0)
         gpv = tag_map.get("GrossPositionValue", sum(p.abs_notional_usd for p in positions))
-        imr = tag_map.get("InitMarginReq", sum(p.init_margin_req_usd for p in positions))
-        mmr = tag_map.get("MaintMarginReq", sum(p.maint_margin_req_usd for p in positions))
-        avail = tag_map.get("AvailableFunds", elv - imr)
-        excess_liq = tag_map.get("ExcessLiquidity", elv - mmr)
-        sma = tag_map.get("SMA", avail)
-        bp = tag_map.get("BuyingPower", avail * 4.0)
+        imr = tag_map.get("InitMarginReq", 0.0)
+        mmr = tag_map.get("MaintMarginReq", 0.0)
+        avail = tag_map.get("AvailableFunds", 0.0)
+        excess_liq = tag_map.get("ExcessLiquidity", 0.0)
+        sma = tag_map.get("SMA", 0.0)
+        bp = tag_map.get("BuyingPower", 0.0)
 
-        # 若 TWS 回傳真實總維持保證金 (mmr) 與單一部位估算不同，同步校準各持倉實際保證金率以確保表格加總一致
-        est_mmr_sum = sum(p.maint_margin_req_usd for p in positions)
-        if mmr > 0 and est_mmr_sum > 0 and abs(mmr - est_mmr_sum) > 1.0:
-            scale = mmr / est_mmr_sum
-            for p in positions:
-                p.maint_margin_rate = round(min(1.0, p.maint_margin_rate * scale), 4)
-                p.init_margin_rate = round(min(1.0, max(p.init_margin_rate, p.maint_margin_rate)), 4)
+        # 第 4 項：已刪除原本 308-314 行等比例縮放各持倉 maint_margin_rate 的程式碼！
+        # 各持倉保留原始假設保證金率，並同時回傳官方 maint_margin_req 與持倉估計加總 est_maint_margin_sum
 
-        # 嚴格依據 ExcessLiquidity / NetLiquidation 計算真實 Cushion（避免 TWS Paper 帳號回傳固定值 1.0）
-        cushion = excess_liq / nlv
-        eff_margin_pct = (nlv / mmr * 100.0) if mmr > 0 else 999.0
-        gross_lev = gpv / nlv
-        signed_beta_dollars = sum(p.market_value_usd * p.beta for p in positions)
-        beta_lev = abs(signed_beta_dollars) / nlv
+        if nlv <= 0:
+            cushion = -1.0
+            gross_lev = 99.9 if gpv > 0 else 0.0
+        else:
+            cushion = excess_liq / nlv
+            gross_lev = gpv / nlv
+
+        # 補充 C：等效維持率統一採用 ELV ÷ MMR
+        if mmr <= 0:
+            eff_margin_pct = 999.0
+        elif elv <= 0:
+            eff_margin_pct = 0.0
+        else:
+            eff_margin_pct = (elv / mmr) * 100.0
+
+        beta_lev, beta_cov_pct, beta_missing = compute_beta_leverage_and_coverage(positions, nlv)
 
         erosion_slope = sum(
-            p.market_value_usd * p.beta * (1.0 - p.maint_margin_rate)
+            p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
             for p in positions
-            if p.market_value_usd * p.beta > 0
+            if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
         )
-        dist_liq = min(99.9, (excess_liq / erosion_slope) * 100.0) if erosion_slope > 1.0 else 99.9
+        if excess_liq <= 0 or nlv <= 0:
+            dist_liq = 0.0
+        elif erosion_slope <= 1.0:
+            dist_liq = 99.9
+        else:
+            dist_liq = min(99.9, (excess_liq / erosion_slope) * 100.0)
         unprotected_count = sum(1 for p in positions if p.stop_loss_price is None)
 
         return AccountSummary(
@@ -349,6 +570,14 @@ class LiveIBAdapter(BrokerAdapter):
             beta_weighted_leverage=round(beta_lev, 2),
             distance_to_liquidation_pct=round(max(0.0, dist_liq), 2),
             unprotected_positions_count=unprotected_count,
+            maint_margin_source="ibkr" if "MaintMarginReq" in tag_map else "missing",
+            est_maint_margin_sum=round(est_mmr_sum, 2),
+            beta_coverage_pct=round(beta_cov_pct, 1),
+            beta_missing_symbols=beta_missing,
+            official_data_complete=official_complete,
+            missing_official_tags=missing_tags,
+            is_paper_account=is_paper_account_id(acct_id),
+            real_trading_blocked=is_real_trading_blocked(acct_id, True),
         )
 
     def what_if_margin_impact(self, proposal: OrderProposal) -> Optional[Tuple[float, float, float]]:
@@ -377,7 +606,11 @@ class LiveIBAdapter(BrokerAdapter):
 
     def execute_order(self, proposal: OrderProposal) -> Dict[str, str | float]:
         if not self.is_connected:
-            raise RuntimeError("IBKR 尚未連線，無法送出真實委託單")
+            raise RuntimeError("IBKR 尚未連線，無法送出委託單")
+        if is_real_trading_blocked(self._account_id, True):
+            raise PermissionError(
+                f"偵測到非 D 開頭之真實帳戶 ({self._account_id})，系統已強制鎖定所有送單功能以保護實盤資金。"
+            )
         from ib_async import StopOrder  # type: ignore
 
         async def _do_exec():
@@ -407,6 +640,10 @@ class LiveIBAdapter(BrokerAdapter):
     def execute_fx_conversion(self, from_currency: str, to_currency: str, to_amount: float) -> Dict[str, str | float]:
         if not self.is_connected:
             raise RuntimeError("IBKR 尚未連線，無法執行換匯")
+        if is_real_trading_blocked(self._account_id, True):
+            raise PermissionError(
+                f"偵測到非 D 開頭之真實帳戶 ({self._account_id})，系統已強制鎖定換匯下單功能以保護實盤資金。"
+            )
         from ib_async import Forex, MarketOrder  # type: ignore
 
         async def _do_fx():

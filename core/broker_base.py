@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 from typing import Dict, List, Optional, Tuple
 
-from core.models import AccountSummary, CurrencyBalance, OrderProposal, Position
+from core.models import AccountSummary, CurrencyBalance, OrderProposal, Position, Quote
+
+
+def is_paper_account_id(account_id: str) -> bool:
+    """IBKR 模擬帳戶 (Paper Trading) 帳號固定以 D 開頭（例如 DU..., DF..., DUR...）。"""
+    cleaned = (account_id or "").strip().upper()
+    return cleaned.startswith("D")
+
+
+def is_real_trading_blocked(account_id: str, is_live_ib: bool) -> bool:
+    """
+    實盤下單保護閘門：
+    若目前已連線真實 TWS/Gateway，且帳號不是 D 開頭（代表為真實資金帳戶），
+    除非環境變數明確設定 ALLOW_REAL_TRADING=true，否則一律鎖定所有送單與換匯功能。
+    """
+    if not is_live_ib:
+        return False
+    if is_paper_account_id(account_id):
+        return False
+    allow_env = os.getenv("ALLOW_REAL_TRADING", "").strip().lower() in ("1", "true", "yes")
+    return not allow_env
 
 
 class BrokerAdapter(ABC):
-    """統一封裝 IBKR 帳戶資訊、多幣別餘額、持倉、What-If 保證金試算與委託下單"""
+    """統一封裝 IBKR 帳戶資訊、多幣別餘額、持倉、即時報價、What-If 保證金試算與委託下單"""
 
     @abstractmethod
     def get_account_summary(self) -> AccountSummary:
@@ -22,6 +43,10 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def get_currency_balances(self) -> List[CurrencyBalance]:
         """取得多幣別現金與融資餘額"""
+
+    @abstractmethod
+    def get_quote(self, symbol: str) -> Optional[Quote]:
+        """取得指定標的之報價快照（含來源、IBKR 報價類型與交易時段狀態）"""
 
     @abstractmethod
     def what_if_margin_impact(self, proposal: OrderProposal) -> Optional[Tuple[float, float, float]]:
