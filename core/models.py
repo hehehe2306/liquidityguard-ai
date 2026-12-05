@@ -1,0 +1,290 @@
+"""Data models for IBKR account liquidity, positions, FX balances, orders, and risk evaluations."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Dict, List, Optional
+from pydantic import BaseModel, Field
+
+
+class AssetClass(str, Enum):
+    STK = "STK"      # 股票 / ETF
+    CASH = "CASH"    # 外匯現貨 / 保證金貨幣對 (e.g. USD.JPY, EUR.USD)
+
+
+class OrderSide(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OrderType(str, Enum):
+    MKT = "MKT"
+    LMT = "LMT"
+    STP = "STP"
+
+
+class RiskVerdict(str, Enum):
+    PASS = "PASS"          # 綠燈：通過風控守門員審核
+    WARNING = "WARNING"    # 黃燈：觸及警戒閾值，建議縮減部位或強制附帶停損
+    REJECT = "REJECT"      # 紅燈：嚴重威脅超額流動性或觸發強平風險，拒絕放行
+
+
+class CurrencyBalance(BaseModel):
+    """IBKR 多幣別現金餘額明細（例如正 TWD/JPY 抵押、負 USD 融資借款）"""
+    currency: str = Field(..., description="幣別代碼，例如 USD, TWD, JPY, EUR")
+    cash_balance: float = Field(..., description="該幣別帳面現金餘額（負數代表向 IB 融資借入該幣別）")
+    fx_rate_to_usd: float = Field(..., description="1 單位該幣別折合多少 USD（例如 USD=1.0, TWD=0.0308, JPY=0.0066, EUR=1.08）")
+    collateral_haircut: float = Field(0.05, description="非基準幣別作為跨幣別保證金抵押時的折扣率 (Haircut)，USD 為 0.0")
+    borrow_apr: float = Field(0.063, description="該幣別負餘額融資年化利率 (IBKR Benchmark + Spread)")
+    credit_apr: float = Field(0.038, description="該幣別正餘額閒置計息年化利率")
+
+    @property
+    def usd_equivalent(self) -> float:
+        return self.cash_balance * self.fx_rate_to_usd
+
+    @property
+    def effective_collateral_usd(self) -> float:
+        """扣除跨幣別抵押折扣 (Haircut) 後對保證金的有效貢獻值"""
+        val = self.usd_equivalent
+        if val > 0 and self.currency != "USD":
+            return val * (1.0 - self.collateral_haircut)
+        return val
+
+    @property
+    def annual_interest_usd(self) -> float:
+        """年化利息收支預估（負數代表每年需支付給 IB 的融資利息拖累）"""
+        val = self.usd_equivalent
+        if val < 0:
+            return val * self.borrow_apr
+        return val * self.credit_apr
+
+
+class Position(BaseModel):
+    """帳戶持倉部位（支援美股/ETF 與外匯貨幣對）"""
+    symbol: str = Field(..., description="標的代號，如 NVDA, TSLA, SPY, TLT, USD.JPY, EUR.USD")
+    asset_class: AssetClass = Field(AssetClass.STK)
+    currency: str = Field("USD", description="計價幣別")
+    quantity: float = Field(..., description="持倉數量（正數做多、負數做空；FX 為基準貨幣單位數）")
+    avg_cost: float = Field(..., description="平均成本價")
+    market_price: float = Field(..., description="最新市價")
+    beta: float = Field(1.0, description="相對 S&P 500 (SPY) 之風險係數 Beta")
+    atr_14: float = Field(..., description="14 日平均真實波幅 (ATR)，衡量波動風險而非漲跌加速度")
+    adv_usd: float = Field(..., description="20 日平均日成交金額 (USD)，衡量市場流動性深度")
+    spread_bps: float = Field(2.0, description="買賣價差基點 (bps)，衡量即時變現滑價成本")
+    init_margin_rate: float = Field(0.25, description="IB 初始保證金率（高波動股或集中持倉可能動態調高至 0.35~0.50）")
+    maint_margin_rate: float = Field(0.25, description="IB 維持保證金率（美股 Reg-T 標準多頭 25%，空頭 30%，FX 約 2%~5%）")
+    stop_loss_price: Optional[float] = Field(None, description="目前已掛設的保護性停損價（None 代表裸奔無停損）")
+
+    @property
+    def market_value_usd(self) -> float:
+        """部位美元市值（外匯部位若為 USD.JPY 則 quantity 即為 USD 名目本金）"""
+        if self.asset_class == AssetClass.CASH:
+            if self.symbol.startswith("USD."):
+                return self.quantity
+            # 如 EUR.USD，market_price 為 1 EUR 兌多少 USD
+            return self.quantity * self.market_price
+        return self.quantity * self.market_price
+
+    @property
+    def abs_notional_usd(self) -> float:
+        return abs(self.market_value_usd)
+
+    @property
+    def unrealized_pnl_usd(self) -> float:
+        if self.asset_class == AssetClass.CASH and self.symbol.startswith("USD."):
+            # 例如 USD.JPY 買入 50,000 USD @ 150.0, 現價 152.0 -> 獲利 (152-150)/152 * 50000 USD
+            if self.market_price <= 0:
+                return 0.0
+            return self.quantity * (self.market_price - self.avg_cost) / self.market_price
+        return self.quantity * (self.market_price - self.avg_cost)
+
+    @property
+    def init_margin_req_usd(self) -> float:
+        return self.abs_notional_usd * self.init_margin_rate
+
+    @property
+    def maint_margin_req_usd(self) -> float:
+        return self.abs_notional_usd * self.maint_margin_rate
+
+    @property
+    def atr_pct(self) -> float:
+        if self.market_price <= 0:
+            return 0.0
+        return (self.atr_14 / self.market_price) * 100.0
+
+
+class AccountSummary(BaseModel):
+    """盈透證券 (IBKR) 帳戶資金流動性與保證金核心快照"""
+    account_id: str
+    scenario_name: str = Field("Custom", description="目前載入之帳戶劇本名稱")
+    is_live_ib: bool = Field(False, description="是否為真實連線 TWS/Gateway")
+    base_currency: str = "USD"
+    net_liquidation: float = Field(..., description="淨清算價值 (NLV)")
+    equity_with_loan: float = Field(..., description="含貸款價值資產 (ELV)")
+    total_cash_usd: float = Field(..., description="折合美元總現金淨額")
+    gross_position_value: float = Field(..., description="總持倉絕對市值 (GPV)")
+    init_margin_req: float = Field(..., description="初始保證金需求 (IMR)")
+    maint_margin_req: float = Field(..., description="維持保證金需求 (MMR)")
+    available_funds: float = Field(..., description="可用資金 (ELV - IMR，決定能否開新倉)")
+    excess_liquidity: float = Field(..., description="超額流動性 (ELV - MMR，IB 盤中即時強平生死線，<=0 立即砍倉)")
+    sma: float = Field(..., description="特殊備忘錄帳戶 (Reg-T 隔夜維持緩衝，美東 16:00 不可為負)")
+    buying_power: float = Field(..., description="購買力")
+    cushion: float = Field(..., description="IB 風險緩衝率 = ExcessLiquidity / NetLiquidation")
+    effective_margin_ratio_pct: float = Field(..., description="等效維持率 (%) = NetLiquidation / MaintMarginReq * 100 (無部位時為 999.0)")
+    gross_leverage: float = Field(..., description="原始總槓桿倍數 = GrossPositionValue / NetLiquidation")
+    beta_weighted_leverage: float = Field(..., description="風險係數調整後槓桿 (Beta-Weighted Leverage)")
+    distance_to_liquidation_pct: float = Field(..., description="距離強制平倉可承受之大盤 (SPY) 跌幅百分比")
+    unprotected_positions_count: int = Field(0, description="未設定停損價的裸奔持倉檔數")
+
+
+class OrderProposal(BaseModel):
+    """待審核或待執行的交易委託單"""
+    symbol: str
+    asset_class: AssetClass = AssetClass.STK
+    side: OrderSide
+    quantity: float = Field(..., gt=0)
+    order_type: OrderType = OrderType.LMT
+    limit_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    rationale: str = ""
+
+
+class PreTradeCheckResult(BaseModel):
+    """模組 1：下單前風控守門員評估報告"""
+    proposal: OrderProposal
+    verdict: RiskVerdict
+    verdict_title: str
+    reference_price: float
+    order_notional_usd: float
+    # 標的風險與市場流動性指標
+    symbol_beta: float
+    symbol_atr_14: float
+    symbol_atr_pct: float
+    adv_participation_pct: float = Field(..., description="委託金額佔 20 日均成交額百分比")
+    estimated_slippage_bps: float
+    market_liquidity_grade: str = Field(..., description="A (極佳) / B (良好) / C (偏薄) / D (枯竭危險)")
+    # 下單前後帳戶流動性變化
+    pre_excess_liquidity: float
+    post_excess_liquidity: float
+    pre_available_funds: float
+    post_available_funds: float
+    pre_cushion_pct: float
+    post_cushion_pct: float
+    pre_effective_margin_pct: float
+    post_effective_margin_pct: float
+    pre_gross_leverage: float
+    post_gross_leverage: float
+    pre_beta_leverage: float
+    post_beta_leverage: float
+    post_distance_to_liq_pct: float
+    # 停損風險與修正建議
+    suggested_stop_loss: float
+    stop_loss_risk_usd: float = Field(..., description="若觸發停損單，對帳戶 NLV 的單筆折損金額")
+    stop_loss_risk_pct_nlv: float = Field(..., description="單筆停損佔總淨值 NLV 百分比（實務建議 <= 1.5%~2.0%）")
+    max_safe_quantity: float = Field(..., description="維持 Cushion >= 15% 且單筆風險 <= 2% NLV 的最大安全數量")
+    reasons: List[str] = Field(default_factory=list)
+    recommendations: List[str] = Field(default_factory=list)
+
+
+class GridLevelRow(BaseModel):
+    """網格逐格跌穿模擬列"""
+    level_index: int
+    trigger_price: float
+    cumulative_shares: float
+    cumulative_invested_usd: float
+    grid_unrealized_pnl_usd: float
+    projected_nlv: float
+    projected_maint_margin: float
+    projected_excess_liquidity: float
+    projected_cushion_pct: float
+    projected_margin_ratio_pct: float
+    is_liquidated: bool
+
+
+class GridSimulationResult(BaseModel):
+    """模組 2：美股動態網格 + 破網停損壓力測試報告"""
+    symbol: str
+    current_price: float
+    atr_14: float
+    beta: float
+    upper_price: float
+    lower_price: float
+    stop_loss_price: float
+    grid_count: int
+    shares_per_grid: float
+    grid_step_usd: float
+    grid_step_pct: float
+    est_profit_per_grid_usd: float
+    # 最壞情況（全滿倉至下界 & 觸發破網停損）
+    total_max_shares: float
+    total_capital_required_usd: float
+    worst_case_excess_liquidity_at_lower: float
+    worst_case_excess_liquidity_at_stop: float
+    worst_case_cushion_at_stop_pct: float
+    total_loss_at_stop_usd: float
+    total_loss_at_stop_pct_nlv: float
+    liquidated_before_stop: bool = Field(..., description="是否在跌到破網停損價之前，就會先因為超額流動性歸零被 IB 強制砍倉！")
+    first_liquidation_price: Optional[float] = None
+    safe_shares_per_grid: float
+    verdict: RiskVerdict
+    notes: List[str] = Field(default_factory=list)
+    levels: List[GridLevelRow] = Field(default_factory=list)
+
+
+class StressScenarioRow(BaseModel):
+    """單一壓力測試情境結果"""
+    scenario_label: str
+    spy_shock_pct: float
+    margin_hike_multiplier: float
+    fx_usd_appreciation_pct: float
+    projected_portfolio_pnl_usd: float
+    projected_fx_impact_usd: float
+    projected_nlv: float
+    projected_maint_margin: float
+    projected_excess_liquidity: float
+    projected_cushion_pct: float
+    projected_margin_ratio_pct: float
+    status: RiskVerdict
+    status_detail: str = ""
+
+
+class DeleveragingAction(BaseModel):
+    """最佳化動態減倉建議項目"""
+    priority_rank: int
+    symbol: str
+    current_qty: float
+    suggested_sell_qty: float
+    sell_notional_usd: float
+    margin_released_usd: float
+    excess_liquidity_gained_usd: float
+    beta_exposure_reduced_usd: float
+    liquidity_release_score: float = Field(..., description="流動性釋放效率綜合評分")
+    reason: str
+
+
+class StressTestReport(BaseModel):
+    """模組 3：持倉壓力測試與動態減倉建議報告"""
+    target_min_cushion_pct: float
+    scenarios: List[StressScenarioRow]
+    target_scenario_evaluated: str
+    liquidity_shortfall_usd: float
+    deleveraging_plan: List[DeleveragingAction]
+    post_plan_excess_liquidity: float
+    post_plan_cushion_pct: float
+    summary_notes: List[str]
+
+
+class FxExposureReport(BaseModel):
+    """模組 4：外匯保證金與跨幣別資金水位報告"""
+    total_positive_collateral_usd: float
+    total_haircut_loss_usd: float
+    negative_usd_loan: float
+    estimated_annual_net_interest_usd: float
+    annual_interest_drag_pct_nlv: float
+    fx_positions_notional_usd: float
+    fx_effective_leverage: float
+    dual_shock_excess_liquidity: float = Field(..., description="股匯雙殺情境（非美貨幣貶值 8% + 美股下跌 8%）下之超額流動性")
+    dual_shock_cushion_pct: float
+    verdict: RiskVerdict
+    conversion_recommendations: List[str]
+    currency_breakdown: List[Dict[str, float | str]]
