@@ -72,7 +72,7 @@ RAW_TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "run_portfolio_stress_test",
-        "description": "【持倉壓力測試與最佳化減倉建議】模擬大盤閃崩 (SPY 下跌)、VIX 飆升導致 IB 臨時調高維持保證金率、以及匯率波動對帳戶維持率的衝擊（含缺 Beta 部位之中性與保守上界區間），並依『流動性釋放效率』產出優先減倉清單。",
+        "description": "【持倉壓力測試與減倉試算排序】模擬大盤閃崩 (SPY 下跌)、VIX 飆升導致 IB 臨時調高維持保證金率、以及匯率波動對帳戶維持率的衝擊（含缺 Beta 部位之中性與保守上界區間），並依『流動性釋放效率』公式列出減倉試算排序。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -94,7 +94,7 @@ RAW_TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "analyze_fx_and_currency_liquidity",
-        "description": "【外匯保證金與跨幣別資金水位管理】分析帳上多幣別現金（如 TWD, JPY, EUR, USD）、跨幣別抵押折扣 (Haircut)、負美元融資年化利息拖累、股匯雙殺風險，並給出具體 FXCONV 換匯平帳建議。",
+        "description": "【外匯保證金與跨幣別資金水位管理】分析帳上多幣別現金（如 TWD, JPY, EUR, USD）、跨幣別抵押折扣 (Haircut)、負美元融資年化利息拖累、股匯雙殺風險，並列出 FXCONV 換匯平帳試算金額。",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -109,9 +109,9 @@ RAW_TOOL_SPECS: List[Dict[str, Any]] = [
             "properties": {
                 "symbol": {"type": "string", "description": "標的代號"},
                 "side": {"type": "string", "enum": ["BUY", "SELL"], "description": "BUY 或 SELL"},
-                "quantity": {"type": "number", "description": "建議委託股數/數量"},
+                "quantity": {"type": "number", "description": "依自訂門檻試算之委託股數/數量"},
                 "limit_price": {"type": "number", "description": "限價單價格"},
-                "stop_loss_price": {"type": "number", "description": "保護性停損價（開新倉強烈建議必填）"},
+                "stop_loss_price": {"type": "number", "description": "保護性停損價（選填）"},
                 "rationale": {"type": "string", "description": "風控審查與調整此委託單的量化理由摘要"},
             },
             "required": ["symbol", "side", "quantity", "rationale"],
@@ -308,6 +308,6 @@ class AgentToolExecutor:
                     "message": f"已將 {proposal.side.value} {proposal.quantity:g} {proposal.symbol} (@ ${proposal.limit_price:,.2f}, 停損 ${proposal.stop_loss_price or 0:,.2f}) 送至戰情室待核准區（60 秒內有效）。",
                     "proposal": proposal.model_dump(),
                 }
-            return {"staged": False, "message": "建議安全數量為 0，因此未建立待執行委託單。"}
+            return {"staged": False, "message": "依自訂門檻計算上限為 0，因此未建立待執行委託單。"}
 
         return {"error": f"未知的工具名稱：{name}"}

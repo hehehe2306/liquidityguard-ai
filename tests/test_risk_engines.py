@@ -105,6 +105,10 @@ def test_pretrade_gatekeeper_blocks_reckless_momentum_and_illiquid_stock() -> No
     res_reject = gate.evaluate(broker_b, md, reckless_buy)
     assert res_reject.verdict == RiskVerdict.REJECT
     assert res_reject.max_safe_quantity is not None and res_reject.max_safe_quantity < 400
+    rec_joined = " ".join(res_reject.recommendations)
+    assert "依自訂門檻" in rec_joined and "上限為" in rec_joined
+    assert "建議將委託數量" not in rec_joined
+    assert "**" not in rec_joined
 
     reduce_sell = OrderProposal(symbol="NVDA", side=OrderSide.SELL, quantity=300)
     res_pass = gate.evaluate(broker_b, md, reduce_sell)

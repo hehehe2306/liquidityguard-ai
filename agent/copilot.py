@@ -331,7 +331,7 @@ class LiquidityGuardCopilot:
                 f"- **滿倉最大累積股數 / 總投入本金**：`{res['total_max_shares']:,.0f} 股` / `${res['total_capital_required_usd']:,.0f}`",
                 f"- **跌至破網停損時剩餘超額流動性 (Excess Liquidity)**：`${res['worst_case_excess_liquidity_at_stop']:,.0f}`（Cushion `{res['worst_case_cushion_at_stop_pct']:.1f}%`）",
                 f"- **破網最大總虧損**：`${res['total_loss_at_stop_usd']:,.0f}`（佔帳戶總淨值 `{res['total_loss_at_stop_pct_nlv']:.2f}%`）",
-                f"- **建議安全每格股數上限**：**`{res['safe_shares_per_grid']:,.0f} 股 / 格`**",
+                f"- **依自訂門檻每格股數上限**：**`{res['safe_shares_per_grid']:,.0f} 股 / 格`**",
                 "",
                 "#### 關鍵風控結論",
             ]
@@ -363,7 +363,7 @@ class LiquidityGuardCopilot:
                 f"- **預估全年淨利息收支**：`{int_str}`",
                 f"- **股匯雙殺壓力測試 (-8% 美股 / -8% 非美匯率)**：超額流動性 `${fx_res['dual_shock_excess_liquidity']:,.0f}`（Cushion `{fx_res['dual_shock_cushion_pct']:.1f}%`）",
                 "",
-                "#### 資金調度與換匯平帳建議",
+                "#### 跨幣別餘額與換匯平帳試算",
             ]
             for r in fx_res["conversion_recommendations"]:
                 lines.append(f"- {r}")
@@ -437,10 +437,10 @@ class LiquidityGuardCopilot:
                 "",
                 f"- **報價來源與狀態**：`{check.get('quote_label', '未知')}`",
                 f"- **標的風險與市場流動性**：Beta `{beta_str}` ｜ ATR(14) `{atr_str}` ｜ 流動性評級 `{check['market_liquidity_grade']}`（預估滑價 `{slip_str}`）",
-                f"- **2x ATR 建議停損價**：`{stop_str}`",
-                f"- **核定最大安全數量**：**`{safe_q_str}`**",
+                f"- **2x ATR 公式換算停損價**：`{stop_str}`",
+                f"- **依自訂門檻計算上限**：**`{safe_q_str}`**",
                 "",
-                "#### 審查明細與操作建議",
+                "#### 門檻檢核明細",
             ]
             for r in check["reasons"] + check["recommendations"]:
                 lines.append(f"- {r}")
@@ -471,13 +471,13 @@ class LiquidityGuardCopilot:
             f"- **原始總槓桿 vs. Beta 風險係數槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:.2f}x`**（Beta 涵蓋率 `{acct.get('beta_coverage_pct', 100.0):.1f}%`）",
             f"- **未掛設停損單之裸奔持倉**：`{acct['unprotected_positions_count']} 檔`",
             "",
-            "#### 🌪️ 持倉壓力測試與動態減倉建議",
+            "#### 🌪️ 持倉壓力測試與減倉試算排序",
         ]
         for note in stress["summary_notes"]:
             lines.append(f"- {note}")
         if stress["deleveraging_plan"]:
             lines.append("")
-            lines.append("| 優先序 | 標的 | 建議減碼股數 | 釋放保證金 | 壓力下提升流動性 | 優先減倉量化依據 |")
+            lines.append("| 優先序 | 標的 | 試算減碼股數 | 釋放保證金 | 壓力下提升流動性 | 公式排序依據 |")
             lines.append("| :---: | :---: | :---: | :---: | :---: | :--- |")
             for act in stress["deleveraging_plan"]:
                 lines.append(

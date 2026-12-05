@@ -406,8 +406,8 @@ class PreTradeRiskGatekeeper:
             )
             if liq_grade.startswith("D"):
                 verdict = RiskVerdict.WARNING
-                reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），建議使用限價單分批減倉避免滑價。")
-            title = "核准放行（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "核准但留意盤口滑價或限價偏離"
+                reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
+            title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈提醒（減倉釋放流動性，惟須留意價差或滑價）"
         else:
             if post_summary.net_liquidation <= 0 or post_summary.available_funds < 0 or post_summary.excess_liquidity <= 0:
                 verdict = RiskVerdict.REJECT
@@ -460,52 +460,53 @@ class PreTradeRiskGatekeeper:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【單筆風險偏高】預估停損折損佔帳戶淨值 {stop_loss_risk_pct_nlv:.2f}%（建議控制在 {self.max_single_trade_risk_pct_nlv:.1f}% 以內）。"
+                    f"【超過單筆風險門檻】預估停損折損佔帳戶淨值 {stop_loss_risk_pct_nlv:.2f}%（高於自訂門檻 {self.max_single_trade_risk_pct_nlv:.1f}%）。"
                 )
 
             if proposal.stop_loss_price is None or proposal.stop_loss_price <= 0:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
-                reasons.append("【未附帶停損保護單】開倉未設定硬性停損價，違反實務操盤風控紀律。")
+                reasons.append("【未設定停損價】此筆委託未輸入保護性停損價。")
                 if default_stop is not None:
-                    recs.append(f"請務必掛設保護性停損單（依 2 倍 ATR 波幅建議停損價為 ${default_stop:,.2f}）。")
+                    recs.append(f"若依自訂公式（參考價 ± 2 倍 ATR）換算，對應停損價為 ${default_stop:,.2f}。")
             elif prof.atr_14 is not None and stop_dist is not None and stop_dist < 0.5 * prof.atr_14:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【停損距離過窄】設定停損距離 (${stop_dist:,.2f}) 小於 0.5 倍日均波幅 ATR (${prof.atr_14:,.2f})，易被盤中波動洗出場。"
+                    f"【停損距離過窄】設定停損距離 (${stop_dist:,.2f}) 小於 0.5 倍日均波幅 ATR (${prof.atr_14:,.2f})，低於一般日內波動範圍。"
                 )
 
             if liq_grade.startswith("無法評估"):
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
-                reasons.append("【市場流動性無法評估】缺少 20 日均成交額或買賣價差資料，請改用限價單並控制委託規模。")
+                reasons.append("【市場流動性無法評估】缺少 20 日均成交額或買賣價差資料。")
             elif liq_grade.startswith("D"):
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【標的流動性陷阱】委託金額佔該股 20 日均量達 {adv_participation_pct or 0:.2f}% 且買賣價差達 {live_spread_bps or 0:.1f} bps，"
-                    f"急跌停損時將面臨嚴重流動性枯竭與滑價（預估滑價 {est_slippage_bps or 0:.1f} bps）。"
+                    f"【標的流動性不足】委託金額佔該股 20 日均量達 {adv_participation_pct or 0:.2f}% 且買賣價差達 {live_spread_bps or 0:.1f} bps，"
+                    f"預估單邊衝擊滑價達 {est_slippage_bps or 0:.1f} bps。"
                 )
             elif liq_grade.startswith("C") and verdict == RiskVerdict.PASS:
                 verdict = RiskVerdict.WARNING
-                reasons.append(f"【市場流動性偏薄】預估單邊衝擊滑價約 {est_slippage_bps or 0:.1f} bps，請改用限價單分批進場。")
+                reasons.append(f"【市場流動性偏薄】預估單邊衝擊滑價約 {est_slippage_bps or 0:.1f} bps（佔 20 日均量比例偏高）。")
 
             if max_safe_qty is not None and max_safe_qty < proposal.quantity:
                 recs.append(
-                    f"建議將委託數量由 {proposal.quantity:,.0f} 下調至安全上限 **{max_safe_qty:,.0f}**（滿足自訂 Cushion >= {self.min_safe_cushion_pct:.0f}% 與單筆風險 <= {self.max_single_trade_risk_pct_nlv:.1f}% NLV）。"
+                    f"依自訂門檻（Cushion >= {self.min_safe_cushion_pct:.0f}% 且單筆風險 <= {self.max_single_trade_risk_pct_nlv:.1f}% NLV），"
+                    f"上限為 {max_safe_qty:,.0f}（目前輸入為 {proposal.quantity:,.0f}）。"
                 )
             elif verdict == RiskVerdict.PASS:
                 reasons.append(
-                    f"通過流動性、維持率與風險係數審查：下單後 Cushion 為 {post_cushion_pct:.1f}%，"
-                    f"距離強平可承受 SPY 跌幅達 {post_summary.distance_to_liquidation_pct:.1f}%。"
+                    f"符合自訂流動性與風險門檻：下單後 Cushion 為 {post_cushion_pct:.1f}%，"
+                    f"距離自動平倉線可承受 SPY 跌幅約 {post_summary.distance_to_liquidation_pct:.1f}%。"
                 )
 
             if verdict == RiskVerdict.PASS:
-                title = "綠燈放行（符合帳戶流動性與風險預算）"
+                title = "綠燈通過（符合自訂流動性與風險門檻）"
             elif verdict == RiskVerdict.WARNING:
-                title = "黃燈警戒（建議縮減部位、補齊停損或留意缺漏指標）"
+                title = "黃燈警戒（觸及自訂風險門檻或部分指標缺資料）"
             else:
-                title = "紅燈攔截（嚴重威脅超額流動性或違反風控上限）"
+                title = "紅燈攔截（超出自訂超額流動性或風險門檻）"
 
         if verdict == RiskVerdict.REJECT:
             can_submit = False
@@ -601,7 +602,7 @@ class PreTradeRiskGatekeeper:
             stop_loss_risk_pct_nlv=None,
             max_safe_quantity=None,
             reasons=[reason],
-            recommendations=["請確認標的處於開盤交易時段、報價在 60 秒時效內，或切換至模擬／自訂參數模式。"],
+            recommendations=["需具備開盤時段 60 秒內有效報價，或切換至模擬／自訂參數模式方可試算。"],
         )
 
     def _compute_max_safe_quantity(

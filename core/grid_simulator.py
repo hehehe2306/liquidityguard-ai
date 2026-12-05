@@ -202,13 +202,14 @@ class GridMarginSimulator:
             if verdict == RiskVerdict.PASS:
                 verdict = RiskVerdict.WARNING
             notes.append(
-                f"【網格間距過密提醒】單格間距 (${grid_step:,.2f}) 小於 0.35 倍日均 ATR (${atr_val:,.2f})，"
-                f"單邊急跌時會在同一天瞬間買滿多格、快速耗盡保證金緩衝，建議減少格數或拉寬上下界。"
+                f"【網格間距偏密提醒】單格間距 (${grid_step:,.2f}) 小於 0.35 倍日均 ATR (${atr_val:,.2f})，"
+                f"單邊急跌時易於同一日連續買入多格、加速消耗保證金緩衝。"
             )
 
         if safe_shares < shares_per_grid:
             notes.append(
-                f"建議將每格股數由 {shares_per_grid:,.0f} 股下調至 **{safe_shares:,.0f} 股**，確保破網停損前不觸發自動平倉。"
+                f"依自訂門檻（破網停損時 Cushion >= {self.min_safe_cushion_at_stop_pct:.0f}% 且回撤 <= {self.max_grid_stop_loss_pct_nlv:.1f}% NLV），"
+                f"每格股數上限為 {safe_shares:,.0f} 股（目前輸入為 {shares_per_grid:,.0f} 股）。"
             )
 
         return GridSimulationResult(

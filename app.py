@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import html
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -441,7 +442,7 @@ st.markdown(
     </div>
     <div class="philosophy-banner">
     📌 <b>目前載入帳本：</b>{html.escape(summary.scenario_name)}<br>
-    💡 <b>風控核心與規則來源：</b>依 <a href="https://www.ibkrcampus.com/campus/glossary/excess-liquidity/" target="_blank" style="color:#38bdf8;">IBKR 官方規範</a>，IBKR 不提供傳統數日追繳寬限期，一旦 <code>Excess Liquidity &lt; $0</code> 系統可隨時自動市價平倉（Cushion 低於約 10% 僅發送禮貌提醒，不保證寬限期）。本系統設定之 <b>15% / 10% 警戒燈號</b>與<b>等效維持率 (ELV÷MMR)</b> 為本專案自訂風控指標，拒絕盲目追逐漲跌加速度。
+    💡 <b>風控核心與規則來源：</b>依 <a href="https://www.ibkrcampus.com/campus/glossary/excess-liquidity/" target="_blank" style="color:#38bdf8;">IBKR 官方規範</a>，IBKR 不提供傳統數日追繳寬限期，一旦 <code>Excess Liquidity &lt; $0</code> 系統可隨時自動市價平倉（Cushion 低於約 10% 僅發送禮貌提醒，不保證寬限期）。本系統設定之 <b>15% / 10% 警戒燈號</b>與<b>等效維持率 (ELV÷MMR)</b> 為本專案自訂風控指標，僅輸出條件試算結果，<b>不提供個人化投資建議</b>。
     </div>
     """,
     unsafe_allow_html=True,
@@ -605,10 +606,18 @@ tab_ai, tab_gate, tab_grid, tab_stress, tab_fx = st.tabs(
         "🤖 AI 風控助理對話 & 審批",
         "🚦 下單前風控守門員 (What-If)",
         "🕸️ 美股動態網格 + 破網停損",
-        "🌪️ 持倉壓力測試 & 最佳減倉",
+        "🌪️ 持倉壓力測試 & 減倉試算",
         "💱 外匯保證金 & 跨幣別水位",
     ]
 )
+
+
+def _inline_md_to_safe_html(text: str) -> str:
+    """先跳脫 HTML 再將行內 **粗體** 與 `code` 轉為 HTML 標籤，防止在 HTML <div> 區塊內顯示未轉換的星號。"""
+    escaped = html.escape(str(text))
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    return escaped
 
 
 def render_verdict_box(verdict: RiskVerdict, title: str, bullets: List[str]) -> None:
@@ -624,9 +633,10 @@ def render_verdict_box(verdict: RiskVerdict, title: str, bullets: List[str]) -> 
         RiskVerdict.REJECT: "🔴",
         RiskVerdict.UNAVAILABLE: "⚪",
     }[verdict]
-    items_html = "".join(f"<li style='margin-top:4px;'>{b}</li>" for b in bullets)
+    safe_title = _inline_md_to_safe_html(title)
+    items_html = "".join(f"<li style='margin-top:4px;'>{_inline_md_to_safe_html(b)}</li>" for b in bullets)
     st.markdown(
-        f"<div class='{css}'><b>{icon} {title}</b><ul style='margin-bottom:0;'>{items_html}</ul></div>",
+        f"<div class='{css}'><b>{icon} {safe_title}</b><ul style='margin-bottom:0;'>{items_html}</ul></div>",
         unsafe_allow_html=True,
     )
 
@@ -654,8 +664,8 @@ with tab_ai:
         quick_prompt = "NVDA 今天價格漲跌加速度超猛，我想直接追價買進 450 股 NVDA，請幫我審核能不能下單！"
     if r1_c2.button("🕸️ 網格破網測試：TSLA 網格每格 45 股", width="stretch"):
         quick_prompt = "我想開 TSLA 美股網格交易，設定每格買入 45 股（共 8 格），幫我測試跌破網格時維持率撐不撐得住？"
-    if r2_c1.button("🌪️ 閃崩壓力測試與優先減倉建議", width="stretch"):
-        quick_prompt = "幫我對目前帳戶做全套流動性健檢與黑天鵝壓力測試，如果需要減倉降槓桿應該優先賣誰？"
+    if r2_c1.button("🌪️ 閃崩壓力測試與減倉試算排序", width="stretch"):
+        quick_prompt = "幫我對目前帳戶做全套流動性健檢與黑天鵝壓力測試，並依自訂門檻列出減倉試算排序。"
     if r2_c2.button("💱 跨幣別負美元與匯率雙殺診斷", width="stretch"):
         quick_prompt = "請分析我帳戶裡的外匯與跨幣別現金水位，有沒有負美元融資利息或股匯雙殺風險？該怎麼換匯平帳？"
 
@@ -813,7 +823,7 @@ with tab_gate:
         else:
             auto_atr_stop = round(max(0.01, default_lmt * (0.95 if ord_side == "BUY" else 1.05)), 4) if default_lmt > 0 else 1.0
 
-        attach_stop = st.checkbox("附帶保護性停損單 (開倉建議必勾)", value=True)
+        attach_stop = st.checkbox("附帶保護性停損單 (預設帶入 2x ATR 換算價)", value=True)
         stop_val = st.number_input("保護性停損價 ($)", min_value=0.01, value=float(max(0.01, auto_atr_stop))) if attach_stop else None
 
     with r_col:
@@ -857,7 +867,7 @@ with tab_gate:
             delta_color="inverse" if (check_res.stop_loss_risk_pct_nlv or 0.0) > 2.0 else "normal",
         )
         m4.metric(
-            "核定最大安全數量",
+            "自訂門檻數量上限",
             f"{check_res.max_safe_quantity:,.0f}" if check_res.max_safe_quantity is not None else "無法評估",
             f"流動性：{check_res.market_liquidity_grade.split(' ')[0]}",
         )
@@ -908,9 +918,9 @@ with tab_gate:
             and safe_q_val != ord_qty
         )
         safe_btn_label = (
-            f"🛡️ 改用安全上限 ({safe_q_val:,.0f}) 下單"
+            f"🛡️ 套用自訂門檻上限 ({safe_q_val:,.0f}) 下單"
             if (safe_q_val is not None and safe_q_val > 0)
-            else "🛡️ 安全上限下單（目前不適用）"
+            else "🛡️ 套用自訂門檻上限下單（上限為 0 或不適用）"
         )
         if btn_c2.button(
             safe_btn_label,
@@ -1004,7 +1014,7 @@ with tab_grid:
                 f"Cushion {g_res.worst_case_cushion_at_stop_pct:.1f}%",
                 delta_color="normal" if g_res.worst_case_excess_liquidity_at_stop > 0 else "inverse",
             )
-            gm4.metric("建議安全每格股數", f"{g_res.safe_shares_per_grid:,.0f} 股/格", f"破網總回撤 {g_res.total_loss_at_stop_pct_nlv:.1f}% NLV")
+            gm4.metric("自訂門檻每格上限", f"{g_res.safe_shares_per_grid:,.0f} 股/格", f"破網總回撤 {g_res.total_loss_at_stop_pct_nlv:.1f}% NLV")
 
             lvl_labels = [
                 f"第{r.level_index}格 (${r.trigger_price})" if i < len(g_res.levels) - 1 else f"🛑 破網停損 (${r.trigger_price})"
@@ -1110,14 +1120,14 @@ with tab_stress:
     )
 
     if stress_rep.deleveraging_plan:
-        st.markdown("##### 🛠️ 動態減倉建議順序（依保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本排序）")
+        st.markdown("##### 🛠️ 動態減倉試算順序（依自訂公式：保證金釋放率 × Beta 貢獻 ÷ 滑價成本排序）")
         render_fin_table(
             [
                 {
-                    "減倉優先序": f"#{a.priority_rank}",
+                    "排序": f"#{a.priority_rank}",
                     "標的": a.symbol,
                     "測試持倉數": f"{a.current_qty:g}",
-                    "建議減倉數量": f"{a.suggested_sell_qty:g}",
+                    "試算減碼數量": f"{a.suggested_sell_qty:g}",
                     "減碼市值 (USD)": f"${a.sell_notional_usd:,.0f}",
                     "釋放保證金": f"${a.margin_released_usd:,.0f}",
                     "壓力下提升流動性": f"+${a.excess_liquidity_gained_usd:,.0f}",
