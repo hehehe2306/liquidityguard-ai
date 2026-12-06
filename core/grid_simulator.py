@@ -177,8 +177,8 @@ class GridMarginSimulator:
             verdict = RiskVerdict.REJECT
             liq_p_text = f"${first_liq_price:,.2f}" if first_liq_price else f"${stop_loss_price:,.2f}"
             notes.append(
-                f"【致命網格破網風險】當 {prof.symbol} 跌至 {liq_p_text} 時，帳戶超額流動性將跌破零觸發 IBKR 自動平倉！"
-                f"代表撐不到設定的破網停損價 (${stop_loss_price:,.2f}) 就會先在下跌途中被系統減倉！"
+                f"【跌破超額流動性零線】試算顯示：當 {prof.symbol} 跌至 {liq_p_text} 時（高於設定之破網停損價 ${stop_loss_price:,.2f}），"
+                f"預估帳戶超額流動性已降至零以下。"
             )
         elif (
             stop_row.projected_cushion_pct < self.min_safe_cushion_at_stop_pct
@@ -202,8 +202,8 @@ class GridMarginSimulator:
             if verdict == RiskVerdict.PASS:
                 verdict = RiskVerdict.WARNING
             notes.append(
-                f"【網格間距偏密提醒】單格間距 (${grid_step:,.2f}) 小於 0.35 倍日均 ATR (${atr_val:,.2f})，"
-                f"單邊急跌時易於同一日連續買入多格、加速消耗保證金緩衝。"
+                f"【網格間距小於 0.35x ATR】單格間距 (${grid_step:,.2f}) 小於 0.35 倍日均 ATR (${atr_val:,.2f})，"
+                f"單日波動可能連續觸發多格買單、加快保證金消耗。"
             )
 
         if safe_shares < shares_per_grid:

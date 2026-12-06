@@ -172,10 +172,37 @@ def test_offline_cro_copilot_end_to_end() -> None:
     broker = MockIBAdapter(md, "scenario_b_high_leverage")
     copilot = LiquidityGuardCopilot(provider="offline")
 
-    resp = copilot.chat("NVDA 今天漲跌加速度很猛，我要追高買進 500 股 NVDA！", broker, md)
-    assert "紅燈攔截" in resp.reply_markdown
-    assert resp.is_rule_engine is True
-    assert len(resp.tool_calls_made) >= 2
+    resp_order = copilot.chat("NVDA 今天漲跌加速度很猛，我要追高買進 500 股 NVDA！", broker, md)
+    assert "紅燈攔截" in resp_order.reply_markdown
+    assert resp_order.is_rule_engine is True
+    assert len(resp_order.tool_calls_made) >= 2
+
+    resp_grid = copilot.chat("幫我測試 TSLA 網格每格 45 股", broker, md)
+    resp_stress = copilot.chat("請做全帳戶壓力測試與減倉試算", broker, md)
+    broker_c = MockIBAdapter(md, "scenario_c_fx_carry")
+    resp_fx = copilot.chat("檢查外匯與跨幣別負美元水位", broker_c, md)
+
+    forbidden_preachy_phrases = [
+        "切勿",
+        "不能只看",
+        "必須先算",
+        "請留意",
+        "請務必",
+        "風控提醒",
+        "裸奔",
+        "打錯小數點",
+        "建議將",
+        "建議買",
+        "建議賣",
+    ]
+    for reply in (
+        resp_order.reply_markdown,
+        resp_grid.reply_markdown,
+        resp_stress.reply_markdown,
+        resp_fx.reply_markdown,
+    ):
+        for phrase in forbidden_preachy_phrases:
+            assert phrase not in reply, f"Found forbidden preachy/advisory phrase '{phrase}' in reply"
 
 
 # ======================================================================

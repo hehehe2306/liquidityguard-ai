@@ -178,10 +178,10 @@ def init_state() -> None:
             {
                 "role": "assistant",
                 "content": (
-                    "你好！我是 **LiquidityGuard AI 帳戶流動性風控助理**。\n\n"
-                    "本系統不以「價格漲跌加速度」追高殺低，而是依據工具回傳的 **IBKR 超額流動性 (Excess Liquidity)**、"
-                    "**風險係數 (Beta & ATR)**、**市場流動性 (ADV)** 與 **破網停損壓力** 進行量化檢核，並明確標示每一筆數據的來源。\n\n"
-                    "你可以點選上方的**展示快捷指令**，或輸入任何交易想法（例如：`我想買進 300 股 TSLA`、`幫我評估 NVDA 網格`、`檢查外匯負美元風險`）！"
+                    "你好，我是 **LiquidityGuard AI 帳戶流動性風控助理**。\n\n"
+                    "本系統不將短線價格漲跌加速度納入計算，而是依據工具回傳的 **IBKR 超額流動性 (Excess Liquidity)**、"
+                    "**風險係數 (Beta & ATR)**、**市場流動性 (ADV)** 與 **破網停損壓力** 進行量化條件試算，並標示每一筆數據的來源。\n\n"
+                    "可點選上方的**展示快捷指令**，或輸入交易參數（例如：`買進 300 股 TSLA`、`評估 NVDA 網格`、`檢查外匯負美元水位`）。"
                 ),
                 "provider": "System Ready",
                 "tools": [],
@@ -498,7 +498,7 @@ else:
     dist_str = f"SPY -{summary.distance_to_liquidation_pct:.1f}%"
     dist_cls = "sub-good" if summary.distance_to_liquidation_pct >= 25.0 else ("sub-warn" if summary.distance_to_liquidation_pct >= 12.0 else "sub-bad")
 stop_cls = "sub-bad" if summary.unprotected_positions_count > 0 else "sub-good"
-stop_tag = "⚠️ 需補掛保護停損" if summary.unprotected_positions_count > 0 else "🟢 全數受停損保護"
+stop_tag = "⚠️ 未附帶停損單" if summary.unprotected_positions_count > 0 else "🟢 全數附帶停損單"
 
 st.markdown(
     f"""
@@ -529,7 +529,7 @@ st.markdown(
             <div class="kpi-sub {dist_cls}">可用資金 ${summary.available_funds:,.0f}</div>
         </div>
         <div class="kpi-card">
-            <div class="kpi-label">未設停損裸奔部位</div>
+            <div class="kpi-label">未設停損持倉數</div>
             <div class="kpi-val">{summary.unprotected_positions_count} 檔</div>
             <div class="kpi-sub {stop_cls}">{stop_tag}</div>
         </div>
@@ -671,8 +671,8 @@ with tab_ai:
     r1_c1, r1_c2 = st.columns(2)
     r2_c1, r2_c2 = st.columns(2)
     quick_prompt = None
-    if r1_c1.button("🔥 追高反例：NVDA 急拉買 450 股", width="stretch"):
-        quick_prompt = "NVDA 今天價格漲跌加速度超猛，我想直接追價買進 450 股 NVDA，請幫我審核能不能下單！"
+    if r1_c1.button("🚦 超額委託測試：NVDA 買進 450 股", width="stretch"):
+        quick_prompt = "NVDA 今天短線急拉，我想買進 450 股 NVDA，請幫我檢核下單前後的超額流動性與風險門檻變化。"
     if r1_c2.button("🕸️ 網格破網測試：TSLA 網格每格 45 股", width="stretch"):
         quick_prompt = "我想開 TSLA 美股網格交易，設定每格買入 45 股（共 8 格），幫我測試跌破網格時維持率撐不撐得住？"
     if r2_c1.button("🌪️ 閃崩壓力測試與減倉試算排序", width="stretch"):

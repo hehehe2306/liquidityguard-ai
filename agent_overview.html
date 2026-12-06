@@ -356,14 +356,14 @@
           </div>
           <ul class="clean">
             <li><span class="status-ok">已實作</span><b>客觀職責定位：</b>移除虛構「15 年華爾街經驗」人設，明確定義為「依據量化工具回傳數字解釋 IBKR 帳戶流動性與保證金風險的輔助助理」。</li>
-            <li><span class="status-ok">已實作</span><b>拒絕動能追高：</b>遇到因「價格漲跌加速度」想重倉追價時，強制轉向檢視 <code>Excess Liquidity</code>、<code>Cushion</code>、<code>Beta</code> 與 <code>ATR(14)</code>。</li>
+            <li><span class="status-ok">已實作</span><b>評估範圍與中立語氣：</b>不納入短線價格漲跌加速度，亦不使用「切勿追高」等勸誡語氣；僅客觀計算對 <code>Excess Liquidity</code>、<code>Cushion</code>、<code>Beta</code> 與 <code>ATR(14)</code> 之變化。</li>
             <li><span class="status-ok">已實作</span><b>零心算與誠實揭露：</b>嚴禁 AI 自行心算保證金或編造缺漏數字；工具回傳 <code>None</code> 或 <code>UNAVAILABLE</code> 時必須如實告知「缺資料／無法評估」。</li>
             <li><span class="status-ok">已實作</span><b>不提供個人化投資建議：</b>禁止「建議買賣／建議下調股數」語氣，統一輸出條件試算結果（如：<code>依自訂門檻，上限為 0</code>）。</li>
             <li><span class="status-ok">已實作</span><b>區分官方與自訂門檻：</b>明辨 IBKR 官方強平線（<code>Excess Liquidity &lt; $0</code>）與本專案自訂警戒燈號（<code>15% / 10%</code>、<code>ELV ÷ MMR</code>）。</li>
           </ul>
           <details>
             <summary>展開檢視實際系統提示詞摘要（CRO_SYSTEM_PROMPT）</summary>
-            <pre>1. 拒絕單純看價格漲跌加速度（聚焦 Excess Liquidity、Cushion、Beta & ATR）
+            <pre>1. 評估範圍設定：不納入短線價格漲跌加速度，禁止勸誡說教語氣（聚焦 Excess Liquidity、Cushion、Beta & ATR）
 2. 區分 IBKR 官方規則（Excess Liquidity &lt; 0 自動平倉）與本專案自訂 15%/10% 警戒燈號
 3. 四大維度嚴禁自行心算，必須呼叫 7 個工具並如實標示缺資料
 4. Human-in-the-Loop：僅能透過 stage_order_for_approval 送至前端待審批卡

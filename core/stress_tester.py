@@ -159,25 +159,25 @@ class PortfolioStressTester:
         if liquidated_rows:
             first_liq = liquidated_rows[0]
             notes.append(
-                f"🚨 **【強制減倉警報】** 在「{first_liq.scenario_label}」情境下，超額流動性跌破零（**${first_liq.projected_excess_liquidity:,.0f}**），"
-                f"IBKR 在超額流動性低於零時會啟動盤中即時自動平倉（不提供傳統數日追繳寬限期）！"
+                f"🔴 **【低於超額流動性零線】** 在「{first_liq.scenario_label}」情境下，預估超額流動性為 **${first_liq.projected_excess_liquidity:,.0f}**（低於零；"
+                f"依 IBKR 規則可啟動盤中自動平倉，不提供傳統數日追繳寬限期）。"
             )
         elif eff_gross_lev <= 1.0:
             notes.append(
-                f"💡 **【為何不會觸發 IB 強制平倉？】** 目前測試倉位總槓桿僅 **{eff_gross_lev:.2f}x（<= 1.0x，屬現股無融資借款、帳上保有正現金）**；"
-                f"即使股市大跌最多僅造成**帳面淨值回撤**。👉 **想測試融資滿倉斷頭與自動減倉清單，請將上方第 4 個滑桿『模擬融資擴倉倍數』拉至 `4.0x` 以上，或切換『劇本 B（高槓桿帳戶）』！**"
+                f"ℹ️ **【現股無融資說明】** 目前測試倉位總槓桿為 **{eff_gross_lev:.2f}x（<= 1.0x，屬現股無融資借款、帳上保有正現金）**；"
+                f"股市下跌時僅反映帳面淨值回撤，超額流動性維持正值。若需模擬融資擴倉情境，可調整上方第 4 個滑桿『模擬融資擴倉倍數』（如 `4.0x`），或切換『劇本 B（高槓桿帳戶）』。"
             )
         else:
             notes.append(
-                f"目前測試槓桿為 **{eff_gross_lev:.2f}x**，在預設情境下超額流動性尚維持正值，但若繼續拉大跌幅或保證金倍數即可能跌破安全線。"
+                f"目前測試槓桿為 **{eff_gross_lev:.2f}x**，在設定情境下預估超額流動性維持正值。"
             )
 
         if shortfall > 0 and plan:
             total_sell = sum(a.sell_notional_usd for a in plan)
             notes.append(
-                f"🛠️ 針對「{target_row.scenario_label}」，距離自訂安全緩衝線 {self.target_min_cushion_pct:.0f}% 之流動性缺口為 **${shortfall:,.0f}**。"
-                f"系統已依【保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本】排出最佳減倉清單（合計減碼 ${total_sell:,.0f}），"
-                f"執行後壓力下 Cushion 將拉回 **{post_cushion:.1f}%**。"
+                f"🛠️ 針對「{target_row.scenario_label}」，距離自訂緩衝門檻 {self.target_min_cushion_pct:.0f}% 之流動性缺口為 **${shortfall:,.0f}**。"
+                f"依自訂公式【保證金釋放率 × Beta 降險貢獻 ÷ 滑價成本】試算減碼合計 ${total_sell:,.0f} 後，"
+                f"壓力下預估 Cushion 為 **{post_cushion:.1f}%**。"
             )
         else:
             nlv_dd_pct = (
@@ -441,7 +441,7 @@ class PortfolioStressTester:
                 tag_suffix = " (樣本內參考上限)" if not p.has_beta else ""
                 reasons_tag.append(f"高 Beta 波動 ({b_eff:.2f}{tag_suffix})")
             if p.stop_loss_price is None:
-                reasons_tag.append("未設停損裸奔")
+                reasons_tag.append("未附帶停損價")
             if p.spread_bps is not None and p.spread_bps <= 3.0:
                 reasons_tag.append(f"高流動性低滑價 ({p.spread_bps:.1f} bps)")
 

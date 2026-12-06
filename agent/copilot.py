@@ -323,7 +323,7 @@ class LiquidityGuardCopilot:
             lines = [
                 f"### 🛡️ 網格流動性與破網停損審查報告：{sym}（{badge}）",
                 "",
-                "做網格交易不能只看單格震盪價差，必須先算**「價格一路跌穿下界買滿倉時，會不會在碰到停損價之前先讓超額流動性跌破零」**：",
+                "以下為價格逐格跌穿網格下界全數成交、並跌至破網停損價時之累積資金與超額流動性試算結果：",
                 "",
                 f"- **現價 / 日均波幅 ATR(14)**：`${res['current_price']:,.2f}` / `${res['atr_14']:,.2f}`（Beta `{beta_txt}`）",
                 f"- **動態 ATR 網格區間**：`${res['lower_price']:,.2f}` ~ `${res['upper_price']:,.2f}`（共 `{res['grid_count']}` 格，單格間距 `${res['grid_step_usd']:,.2f}`）",
@@ -375,7 +375,7 @@ class LiquidityGuardCopilot:
                 staged_orders=executor.staged_orders,
             )
 
-        # 情境 C：買進 / 賣出 / 加碼 / 追高 -> 下單前風控守門員
+        # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員
         if any(k in user_message for k in ["買", "賣", "加碼", "追", "做多", "做空", "開倉", "下單", "BUY", "SELL"]):
             sym = detected_symbol or "NVDA"
             side = "SELL" if any(k in user_message for k in ["賣", "減倉", "做空", "平倉", "SELL"]) else "BUY"
@@ -426,7 +426,7 @@ class LiquidityGuardCopilot:
             lines = [
                 f"### 🚦 下單前風控守門員裁決：{side} {qty:,.0f} {sym} ➔ {badge}",
                 "",
-                "> 💡 **風控提醒**：切勿因為標的短線急拉或「價格漲跌加速度」強勁就重倉追價！請先確認報價有效性，並檢視這筆單對 `Excess Liquidity`（IBKR 官方強平線 `< $0`）與本專案自訂緩衝門檻（`>= 15%`）的影響：",
+                "> ℹ️ **評估口徑**：本模組不納入短線價格漲跌加速度，僅依目前有效報價計算此筆委託對 `Excess Liquidity`（IBKR 官方平倉線 `< $0`）與本專案自訂門檻（`Cushion >= 15%`）之變化：",
                 "",
                 "| 指標項目 | 下單前 | 下單後預估 | 門檻說明 |",
                 "| :--- | :---: | :---: | :---: |",
@@ -474,7 +474,7 @@ class LiquidityGuardCopilot:
             f"- **淨清算價值 (NLV)**：`${acct['net_liquidation']:,.0f}` ｜ **維持保證金 (MMR)**：`${acct['maint_margin_req']:,.0f}`（來源：`{acct.get('maint_margin_source', 'demo')}`）",
             f"- **超額流動性 (Excess Liquidity)**：**`${acct['excess_liquidity']:,.0f}`**（{dist_acct_txt}）",
             f"- **原始總槓桿 vs. 多頭 Beta 加權槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:+.2f}x`**（Beta 涵蓋率 `{acct.get('beta_coverage_pct', 100.0):.1f}%`）",
-            f"- **未掛設停損單之裸奔持倉**：`{acct['unprotected_positions_count']} 檔`",
+            f"- **未設定停損價之持倉數**：`{acct['unprotected_positions_count']} 檔`",
             "",
             "#### 🌪️ 持倉壓力測試與減倉試算排序",
         ]
@@ -491,7 +491,7 @@ class LiquidityGuardCopilot:
                 )
 
         if fx_res["negative_usd_loan"] > 1000 and fx_res["conversion_recommendations"]:
-            lines.append("\n#### 💱 跨幣別資金水位提醒")
+            lines.append("\n#### 💱 跨幣別資金水位試算")
             lines.append(f"- {fx_res['conversion_recommendations'][0]}")
 
         return CopilotTurnResponse(

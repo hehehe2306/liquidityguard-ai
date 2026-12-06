@@ -74,14 +74,14 @@ def evaluate_quote_gate(
 
     # D 開頭 IBKR Paper 模擬帳戶
     if quote.market_data_type == 1:
-        warn = "即時報價缺少雙邊 Bid/Ask，請留意限價合理性" if (quote.bid is None or quote.ask is None) else ""
+        warn = "即時報價缺少雙邊 Bid/Ask 欄位" if (quote.bid is None or quote.ask is None) else ""
         return True, True, "", warn
     if quote.market_data_type == 3:
         return (
             True,
             True,
             "",
-            "⚠️ 延遲報價・限模擬帳戶 (Paper) 試用（真實帳戶一律封鎖延遲報價）",
+            "延遲報價（僅開放模擬帳戶試算；真實帳戶不啟用）",
         )
     return False, False, f"無法辨識 IBKR 報價類型 ({quote.market_data_type})，停用審查與送單", ""
 
@@ -95,7 +95,7 @@ def check_limit_price_collar(
     """
     限價合理性防呆檢查（必做）：
     買單限價高於 Ask（無 Ask 時取參考價）超過 1%，或賣單限價低於 Bid（無 Bid 時取參考價）超過 1% 時，
-    要求操盤手二次勾選確認，防止打錯小數點或偏離盤口立即不利成交。
+    標示需要二次勾選確認，以核對限價與小數點輸入。
     """
     if limit_price is None or limit_price <= 0 or quote is None:
         return False, ""
@@ -106,7 +106,7 @@ def check_limit_price_collar(
             dev_pct = (limit_price / bench - 1.0) * 100.0
             return (
                 True,
-                f"買進限價 (${limit_price:,.4f}) 高於賣方參考價 (${bench:,.4f}) 達 +{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 防呆上限），請確認是否打錯小數點！",
+                f"買進限價 (${limit_price:,.4f}) 高於賣方參考價 (${bench:,.4f}) 達 +{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 自訂防呆門檻）。",
             )
     else:
         bench = quote.bid if (quote.bid is not None and quote.bid > 0) else quote.reference_price
@@ -114,13 +114,13 @@ def check_limit_price_collar(
             dev_pct = (1.0 - limit_price / bench) * 100.0
             return (
                 True,
-                f"賣出限價 (${limit_price:,.4f}) 低於買方參考價 (${bench:,.4f}) 達 -{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 防呆上限），請確認是否打錯小數點！",
+                f"賣出限價 (${limit_price:,.4f}) 低於買方參考價 (${bench:,.4f}) 達 -{dev_pct:.2f}%（超過 {collar_pct*100:.1f}% 自訂防呆門檻）。",
             )
     return False, ""
 
 
 class PreTradeRiskGatekeeper:
-    """下單前風控守門員：取代追高殺低，以報價新鮮度、超額流動性、風險係數與停損紀律裁決每一筆委託"""
+    """下單前風控守門員：不納入短線價格漲跌加速度，依報價時效、超額流動性、風險係數與停損距離檢核委託單"""
 
     def __init__(
         self,
@@ -407,23 +407,23 @@ class PreTradeRiskGatekeeper:
             if liq_grade.startswith("D"):
                 verdict = RiskVerdict.WARNING
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
-            title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈提醒（減倉釋放流動性，惟須留意價差或滑價）"
+            title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
             if post_summary.net_liquidation <= 0 or post_summary.available_funds < 0 or post_summary.excess_liquidity <= 0:
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【保證金不足】下單後可用資金為 ${post_summary.available_funds:,.0f}，"
-                    f"超額流動性為 ${post_summary.excess_liquidity:,.0f}，IBKR 在超額流動性低於零時將拒單或啟動即時自動平倉！"
+                    f"【保證金不足】下單後預估可用資金為 ${post_summary.available_funds:,.0f}，"
+                    f"超額流動性為 ${post_summary.excess_liquidity:,.0f}（低於零；依 IBKR 規則可拒單或啟動自動平倉）。"
                 )
             elif post_cushion_pct < self.hard_min_cushion_pct:
                 verdict = RiskVerdict.REJECT
                 dist_note = (
-                    f"，多頭簡化模型下大盤若回檔 {post_summary.distance_to_liquidation_pct:.1f}% 即可能觸發自動平倉"
+                    f"，多頭簡化模型下大盤回檔 {post_summary.distance_to_liquidation_pct:.1f}% 時超額流動性將降至零"
                     if post_summary.distance_to_liquidation_pct is not None
                     else "（持倉含空頭或負向部位，超出多頭破線距離簡化模型）"
                 )
                 reasons.append(
-                    f"【觸及本專案紅線門檻】成交後 Cushion 僅剩 {post_cushion_pct:.1f}%（低於本專案自訂紅線 {self.hard_min_cushion_pct:.0f}%，且已達 IBKR 10% 系統提醒區間）{dist_note}！"
+                    f"【低於自訂紅線門檻】成交後 Cushion 為 {post_cushion_pct:.1f}%（低於自訂紅線 {self.hard_min_cushion_pct:.0f}%，亦低於 IBKR 10% 提醒線）{dist_note}。"
                 )
             elif post_cushion_pct < self.min_safe_cushion_pct:
                 verdict = RiskVerdict.WARNING
@@ -452,15 +452,15 @@ class PreTradeRiskGatekeeper:
                 elif verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【風險係數槓桿過高】標的 Beta 為 {(prof.beta or 0.0):.2f}，成交後已涵蓋部位之多頭 Beta 加權槓桿升至 "
-                    f"{post_summary.beta_weighted_leverage:.2f}x（超過自訂上限 {self.max_beta_leverage:.1f}x）！"
+                    f"【超過自訂 Beta 槓桿上限】標的 Beta 為 {(prof.beta or 0.0):.2f}，成交後已涵蓋部位之多頭 Beta 加權槓桿為 "
+                    f"{post_summary.beta_weighted_leverage:.2f}x（高於自訂上限 {self.max_beta_leverage:.1f}x）。"
                 )
 
             if stop_loss_risk_pct_nlv is None:
                 if verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
-                reasons.append("【停損風險無法評估】標的缺少 ATR(14) 資料且未手動填寫停損價，無法計算單筆折損率與最大安全股數。")
-                recs.append("請手動輸入保護性停損價，或在左側『自訂參數』設定 ATR(14)。")
+                reasons.append("【停損風險無法評估】標的缺少 ATR(14) 資料且未填寫停損價，無法計算單筆折損率與數量上限。")
+                recs.append("需輸入停損價或於左側『自訂參數』設定 ATR(14) 方可計算單筆折損率。")
             elif stop_loss_risk_pct_nlv > self.max_single_trade_risk_pct_nlv * 1.75:
                 verdict = RiskVerdict.REJECT
                 reasons.append(

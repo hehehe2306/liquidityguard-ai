@@ -19,7 +19,7 @@ from core.models import (
 
 SCENARIO_DESCRIPTIONS: Dict[str, str] = {
     "scenario_a_balanced": "劇本 A【穩健跨幣別配置帳戶（模擬）】：零融資借款、流動性充裕 (Cushion ~84%)，適合展示「美股動態網格規劃」與「下單守門員試算」",
-    "scenario_b_high_leverage": "劇本 B【高槓桿科技股滿倉警戒帳戶（模擬）】：帳面獲利但集中高 Beta 股且無停損，Cushion 逼近警戒區！適合展示「攔截追高單」與「閃崩動態減倉」",
+    "scenario_b_high_leverage": "劇本 B【高槓桿科技股集中帳戶（模擬）】：持倉集中高 Beta 標的且未設停損，Cushion 約 14.3%；適合展示「下單門檻攔截」與「壓力測試減倉試算」",
     "scenario_c_fx_carry": "劇本 C【借美元買美股之股匯雙殺帳戶（模擬）】：放台幣與日圓抵押卻借 -$92,000 負美元買美股，適合展示「外幣折價、融資利息拖累與換匯平帳」",
 }
 

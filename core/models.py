@@ -155,7 +155,7 @@ class Position(BaseModel):
     spread_bps: Optional[float] = Field(None, description="買賣價差基點 (bps)；缺資料為 None")
     init_margin_rate: float = Field(0.25, description="假設初始保證金率（IBKR 沒有單檔 API，一律標為假設值）")
     maint_margin_rate: float = Field(0.25, description="假設維持保證金率（IBKR 沒有單檔 API，一律標為假設值）")
-    stop_loss_price: Optional[float] = Field(None, description="目前已掛設的保護性停損價（None 代表裸奔無停損）")
+    stop_loss_price: Optional[float] = Field(None, description="目前已設定的保護性停損價（None 代表未附帶停損價）")
     data_sources: Dict[str, str] = Field(default_factory=dict, description="各欄位資料來源代碼")
 
     def beta_for(self, conservative: bool) -> float:
@@ -231,7 +231,7 @@ class AccountSummary(BaseModel):
     gross_leverage: float = Field(..., description="原始總槓桿倍數 = GrossPositionValue / NetLiquidation")
     beta_weighted_leverage: float = Field(..., description="Beta 風險調整後槓桿 = Σ(持倉市值 × Beta) / NetLiquidation（不取絕對值，保留多空方向；僅適用多頭簡化模型）")
     distance_to_liquidation_pct: Optional[float] = Field(None, description="多頭簡化模型下距離自動平倉可承受之大盤 (SPY) 跌幅百分比；超出簡化模型時為 None")
-    unprotected_positions_count: int = Field(0, description="未設定停損價的裸奔持倉檔數")
+    unprotected_positions_count: int = Field(0, description="未設定停損價的持倉檔數")
     # 第 4 項：官方值與估計值並列，不再反推各持倉保證金率
     maint_margin_source: str = Field("demo", description="maint_margin_req 的來源：ibkr（官方）/ demo（模擬計算）/ missing")
     est_maint_margin_sum: Optional[float] = Field(None, description="各持倉以假設保證金率估計的維持保證金加總")

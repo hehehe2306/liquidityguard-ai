@@ -154,17 +154,17 @@ class FxLiquidityManager:
         if dual_shock_excess <= 0 or dual_shock_cushion_pct < 10.0:
             verdict = RiskVerdict.REJECT
             recs.append(
-                f"【股匯雙殺紅燈】若發生『美股回檔 8% + 非美貨幣貶值 8%』雙殺情境，因負美元債務剛性不變而抵押品縮水，"
-                f"Cushion 將降至 {dual_shock_cushion_pct:.1f}%（超額流動性 ${dual_shock_excess:,.0f}）！"
+                f"【股匯雙殺紅燈】在『美股回檔 8% + 非美貨幣貶值 8%』假設情境下，"
+                f"預估 Cushion 為 {dual_shock_cushion_pct:.1f}%（超額流動性 ${dual_shock_excess:,.0f}）。"
             )
         elif dual_shock_cushion_pct < 15.0 and verdict == RiskVerdict.PASS:
             verdict = RiskVerdict.WARNING
-            recs.append(f"股匯雙殺 (-8%/-8%) 情境下 Cushion 將降至 {dual_shock_cushion_pct:.1f}%（低於本專案自訂 15% 安全線）。")
+            recs.append(f"股匯雙殺 (-8%/-8%) 假設情境下，預估 Cushion 為 {dual_shock_cushion_pct:.1f}%（低於自訂 15% 門檻）。")
 
         if fx_effective_leverage > 1.0:
             if verdict == RiskVerdict.PASS:
                 verdict = RiskVerdict.WARNING
-            recs.append(f"外匯保證金部位名目槓桿為 {fx_effective_leverage:.2f}x，請留意重大數據公布時之跳空滑價風險。")
+            recs.append(f"外匯保證金部位名目槓桿為 {fx_effective_leverage:.2f}x（高於自訂警戒門檻 1.00x）。")
 
         breakdown: List[Dict[str, Optional[float] | str]] = []
         for c in currencies:
