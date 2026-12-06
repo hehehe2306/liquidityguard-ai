@@ -409,27 +409,36 @@ class PreTradeRiskGatekeeper:
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
             title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
-            if post_summary.net_liquidation <= 0 or post_summary.available_funds < 0 or post_summary.excess_liquidity <= 0:
+            if post_summary.net_liquidation <= 0 or post_summary.excess_liquidity <= 0:
                 verdict = RiskVerdict.REJECT
                 reasons.append(
-                    f"【保證金不足】下單後預估可用資金為 ${post_summary.available_funds:,.0f}，"
+                    f"【超額流動性低於零】下單後預估可用資金為 ${post_summary.available_funds:,.0f}，"
                     f"超額流動性為 ${post_summary.excess_liquidity:,.0f}（低於零；依 IBKR 規則可拒單或啟動自動平倉）。"
                 )
-            elif post_cushion_pct < self.hard_min_cushion_pct:
+            elif post_summary.available_funds < 0:
                 verdict = RiskVerdict.REJECT
-                dist_note = (
-                    f"，多頭簡化模型下大盤回檔 {post_summary.distance_to_liquidation_pct:.1f}% 時超額流動性將降至零"
-                    if post_summary.distance_to_liquidation_pct is not None
-                    else "（持倉含空頭或負向部位，超出多頭破線距離簡化模型）"
-                )
                 reasons.append(
-                    f"【低於自訂紅線門檻】成交後 Cushion 為 {post_cushion_pct:.1f}%（低於自訂紅線 {self.hard_min_cushion_pct:.0f}%，亦低於 IBKR 10% 提醒線）{dist_note}。"
+                    f"【初始保證金不足】下單後預估可用資金 (Available Funds) 為 ${post_summary.available_funds:,.0f}（低於零；依 IBKR 規則無法新開倉），"
+                    f"預估超額流動性為 ${post_summary.excess_liquidity:,.0f}。"
                 )
-            elif post_cushion_pct < self.min_safe_cushion_pct:
-                verdict = RiskVerdict.WARNING
-                reasons.append(
-                    f"【流動性緩衝偏低】成交後 Cushion 將降至 {post_cushion_pct:.1f}%（低於本專案自訂安全門檻 {self.min_safe_cushion_pct:.0f}%）。"
-                )
+
+            if post_summary.excess_liquidity > 0:
+                if post_cushion_pct < self.hard_min_cushion_pct:
+                    verdict = RiskVerdict.REJECT
+                    dist_note = (
+                        f"，多頭簡化模型下大盤回檔 {post_summary.distance_to_liquidation_pct:.1f}% 時超額流動性將降至零"
+                        if post_summary.distance_to_liquidation_pct is not None
+                        else "（持倉含空頭或負向部位，超出多頭破線距離簡化模型）"
+                    )
+                    reasons.append(
+                        f"【低於自訂紅線門檻】成交後 Cushion 為 {post_cushion_pct:.1f}%（低於自訂紅線 {self.hard_min_cushion_pct:.0f}%，亦低於 IBKR 10% 提醒線）{dist_note}。"
+                    )
+                elif post_cushion_pct < self.min_safe_cushion_pct:
+                    if verdict == RiskVerdict.PASS:
+                        verdict = RiskVerdict.WARNING
+                    reasons.append(
+                        f"【流動性緩衝偏低】成交後 Cushion 將降至 {post_cushion_pct:.1f}%（低於本專案自訂安全門檻 {self.min_safe_cushion_pct:.0f}%）。"
+                    )
 
             # 第 3 項：缺 Beta / ATR / ADV 時明確標示「無法評估」，最終結論最多 WARNING，不可為 PASS
             if prof.asset_class == AssetClass.STK and prof.beta_source == "missing":
