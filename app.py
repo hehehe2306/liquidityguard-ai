@@ -157,7 +157,8 @@ def init_state() -> None:
         st.session_state.market_data = MarketDataProvider(data_mode="demo")
     if "mock_broker" not in st.session_state or not hasattr(st.session_state.mock_broker, "get_quote"):
         st.session_state.mock_broker = MockIBAdapter(
-            st.session_state.market_data, scenario_key="scenario_a_balanced"
+            st.session_state.market_data,
+            scenario_key=os.getenv("DEMO_DEFAULT_SCENARIO", "scenario_a_balanced"),
         )
     if "live_broker" not in st.session_state or not hasattr(st.session_state.live_broker, "get_quote"):
         st.session_state.live_broker = LiveIBAdapter(
