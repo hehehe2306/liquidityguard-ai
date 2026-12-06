@@ -38,8 +38,8 @@ class PortfolioStressTester:
     持倉壓力測試與最佳化減倉建議引擎：
     - 第 4 項修正：壓力後維持保證金同時計算「加法基準（官方值 + 估計變化量）」與「比例基準（官方值 × 估計比例）」，取較大者，
       並將同一校正係數套用至減倉清單，確保跌 0%、倍數 1 時精確等於 IBKR 官方值，且保證金調升時不低估集中度加收。
-    - 第 3 項修正：遇缺歷史 Beta 之股票持倉時，分別以中性值 (Beta=1.0) 與保守上界 (波動度比 σ_i/σ_SPY 或自訂保守假設) 跑兩次給出區間，
-      紅黃綠判定與減倉清單一律取較差結果；若未涵蓋市值占比 > 20%，明確標示「資料不足，結果僅供參考」。
+    - 第 3 項修正：遇缺歷史 Beta 之股票持倉時，分別以下限 0.0（假設不為負，不塞 1.0 預設值）與「樣本內參考上限 σ_i/σ_SPY」（不足時採自訂保守假設）跑兩次給出區間，
+      下單守門與減倉排序以較差端警示；若未涵蓋市值占比 > 20%，明確標示「資料不足，結果僅供參考」。
     """
 
     def __init__(
@@ -130,12 +130,12 @@ class PortfolioStressTester:
         if data_insufficient:
             notes.append(
                 f"⚠️ **【資料不足，結果僅供參考】** 目前有 **{len(missing_syms)} 檔（{', '.join(missing_syms)}）、占股票市值 {uncovered_pct:.1f}%** "
-                f"缺少長期歷史 Beta（超過 {self.max_uncovered_beta_pct:.0f}% 門檻）。系統已改用「中性值 1.0 vs. 保守上界」區間估算並取較差結果。"
+                f"缺少滿 24 個月歷史 Beta（超過 {self.max_uncovered_beta_pct:.0f}% 門檻）。系統已改用「下限 0.0（假設不為負）vs. 樣本內參考上限」區間估算並以較差端警示。"
             )
         elif missing_syms:
             notes.append(
-                f"ℹ️ 持倉中有 **{len(missing_syms)} 檔（{', '.join(missing_syms)}，占股票市值 {uncovered_pct:.1f}%）** 缺長期歷史 Beta，"
-                f"表格緩衝率以區間呈現，燈號與減倉清單依保守上界（較差者）判定。"
+                f"ℹ️ 持倉中有 **{len(missing_syms)} 檔（{', '.join(missing_syms)}，占股票市值 {uncovered_pct:.1f}%）** 缺滿 24 個月歷史 Beta，"
+                f"表格緩衝率以「下限 0.0 ～ 樣本內參考上限」區間呈現，燈號與減倉排序依較差端警示。"
             )
 
         if summary.maint_margin_gap is not None and abs(summary.maint_margin_gap) > 10.0:
@@ -438,7 +438,7 @@ class PortfolioStressTester:
             if p.maint_margin_rate >= 0.35:
                 reasons_tag.append(f"高保證金假設率 ({p.maint_margin_rate*100:.0f}%)")
             if b_eff >= 1.6:
-                tag_suffix = " (保守上界)" if not p.has_beta else ""
+                tag_suffix = " (樣本內參考上限)" if not p.has_beta else ""
                 reasons_tag.append(f"高 Beta 波動 ({b_eff:.2f}{tag_suffix})")
             if p.stop_loss_price is None:
                 reasons_tag.append("未設停損裸奔")

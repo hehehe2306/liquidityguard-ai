@@ -235,11 +235,12 @@ class MockIBAdapter(BrokerAdapter):
 def compute_beta_leverage_and_coverage(
     positions: List[Position],
     net_liquidation: float,
-) -> Tuple[float, float, List[str]]:
+) -> Tuple[float, float, List[str], bool]:
     """
-    計算 Beta 加權槓桿與 Beta 涵蓋率（第 3 項）：
-    - 只加總有實際 Beta（beta_source != 'missing'）的股票部位，絕不把缺資料部位假裝成 Beta=0 或 1.35 混進去。
-    - 另回傳涵蓋率 (%) = 有 Beta 之股票絕對市值 ÷ 股票總絕對市值，以及缺 Beta 的代號清單。
+    計算多頭簡化模型之 Beta 加權槓桿與涵蓋率（折衷方案 C）：
+    - 公式：Σ(持倉市值 × Beta) ÷ NLV，不取絕對值，保留正負方向，避免將做空怕漲與做多怕跌混為同一數字。
+    - 只加總有實際 Beta（beta_source != 'missing'）的股票部位，另回傳涵蓋率 (%) 與缺 Beta 清單。
+    - 若含股票空頭部位或加權 Beta < 0，標記 out_of_scope=True（超出多頭簡化模型，不輸出大盤下跌破線距離）。
     """
     stk_positions = [p for p in positions if p.asset_class == AssetClass.STK]
     total_stk_notional = sum(p.abs_notional_usd for p in stk_positions)
@@ -248,11 +249,14 @@ def compute_beta_leverage_and_coverage(
 
     coverage_pct = (sum(p.abs_notional_usd for p in covered_stk) / total_stk_notional * 100.0) if total_stk_notional > 0 else 100.0
     signed_beta_dollars = sum(p.market_value_usd * p.beta for p in covered_stk)
+    has_short_stk = any(p.quantity < 0 for p in stk_positions)
+    out_of_scope = has_short_stk or (bool(covered_stk) and signed_beta_dollars < 0.0)
+
     if net_liquidation <= 0:
-        beta_lev = 99.9 if abs(signed_beta_dollars) > 0 else 0.0
+        beta_lev = 99.9 if signed_beta_dollars > 0 else (-99.9 if signed_beta_dollars < 0 else 0.0)
     else:
-        beta_lev = abs(signed_beta_dollars) / net_liquidation
-    return beta_lev, coverage_pct, missing_syms
+        beta_lev = signed_beta_dollars / net_liquidation
+    return beta_lev, coverage_pct, missing_syms, out_of_scope
 
 
 def compute_account_summary_from_holdings(
@@ -302,20 +306,24 @@ def compute_account_summary_from_holdings(
     else:
         effective_margin_ratio_pct = (equity_with_loan / maint_margin_req) * 100.0
 
-    beta_weighted_leverage, beta_cov_pct, beta_missing = compute_beta_leverage_and_coverage(positions, net_liquidation)
+    beta_weighted_leverage, beta_cov_pct, beta_missing, out_of_scope = compute_beta_leverage_and_coverage(positions, net_liquidation)
 
-    # 距離強平安全邊際：缺 Beta 的部位以保守 Beta 上界計算侵蝕斜率
-    net_liq_erosion_per_100pct_drop = sum(
-        p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
-        for p in positions
-        if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
-    )
-    if excess_liquidity <= 0 or net_liquidation <= 0:
-        distance_to_liq_pct = 0.0
-    elif net_liq_erosion_per_100pct_drop <= 1.0:
-        distance_to_liq_pct = 99.9
+    # 距離強平安全邊際（僅適用多頭簡化模型；含空頭或加權 Beta < 0 時設為 None，不輸出失真破線距離）
+    distance_to_liq_pct: Optional[float]
+    if out_of_scope:
+        distance_to_liq_pct = None
     else:
-        distance_to_liq_pct = min(99.9, (excess_liquidity / net_liq_erosion_per_100pct_drop) * 100.0)
+        net_liq_erosion_per_100pct_drop = sum(
+            p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
+            for p in positions
+            if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
+        )
+        if excess_liquidity <= 0 or net_liquidation <= 0:
+            distance_to_liq_pct = 0.0
+        elif net_liq_erosion_per_100pct_drop <= 1.0:
+            distance_to_liq_pct = 99.9
+        else:
+            distance_to_liq_pct = round(min(99.9, (excess_liquidity / net_liq_erosion_per_100pct_drop) * 100.0), 2)
 
     unprotected_count = sum(1 for p in positions if p.stop_loss_price is None)
 
@@ -338,12 +346,13 @@ def compute_account_summary_from_holdings(
         effective_margin_ratio_pct=round(effective_margin_ratio_pct, 2),
         gross_leverage=round(gross_leverage, 2),
         beta_weighted_leverage=round(beta_weighted_leverage, 2),
-        distance_to_liquidation_pct=round(distance_to_liq_pct, 2),
+        distance_to_liquidation_pct=distance_to_liq_pct,
         unprotected_positions_count=unprotected_count,
         maint_margin_source="ibkr" if is_live_ib else "demo",
         est_maint_margin_sum=round(maint_margin_req, 2),
         beta_coverage_pct=round(beta_cov_pct, 1),
         beta_missing_symbols=beta_missing,
+        beta_model_out_of_scope=out_of_scope,
         official_data_complete=True,
         missing_official_tags=[],
         is_paper_account=is_paper_account_id(account_id),

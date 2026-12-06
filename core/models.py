@@ -145,10 +145,10 @@ class Position(BaseModel):
     quantity: float = Field(..., description="持倉數量（正數做多、負數做空；FX 為基準貨幣單位數）")
     avg_cost: float = Field(..., description="平均成本價")
     market_price: float = Field(..., description="最新市價")
-    beta: float = Field(1.0, description="計算用 Beta（缺資料時為中性值 1.0，並以 beta_source='missing' 標示）")
+    beta: float = Field(0.0, description="計算用 Beta（缺資料時區間下限以 0.0 計，假設不為負，不填 1.0 預設值；並以 beta_source='missing' 標示）")
     beta_source: str = Field("demo", description="Beta 來源：demo / yahoo / ibkr / custom / assumption / missing / not_applicable")
     beta_conservative: Optional[float] = Field(
-        None, description="缺 Beta 時的保守值：波動度比上界 σ_i/σ_SPY，資料不足 20 天時改用使用者自訂保守值"
+        None, description="缺 Beta 時的樣本內參考上限 σ_i/σ_SPY（僅界住該段樣本，非未來保證），資料不足時改用使用者自訂假設"
     )
     atr_14: Optional[float] = Field(None, description="14 日 ATR（14 日真實波幅的簡單平均，非 Wilder 平滑）；缺資料為 None")
     adv_usd: Optional[float] = Field(None, description="20 日平均日成交金額 (USD)；缺資料為 None")
@@ -159,9 +159,11 @@ class Position(BaseModel):
     data_sources: Dict[str, str] = Field(default_factory=dict, description="各欄位資料來源代碼")
 
     def beta_for(self, conservative: bool) -> float:
-        """中性情境用 beta；保守情境下，缺 Beta 的持倉改用保守值。"""
-        if conservative and self.beta_source == "missing" and self.beta_conservative is not None:
-            return self.beta_conservative
+        """區間下限對缺 Beta 持倉以 0.0 計（假設不為負）；區間上限採用樣本內參考上限或自訂保守假設。"""
+        if self.beta_source == "missing":
+            if conservative and self.beta_conservative is not None:
+                return self.beta_conservative
+            return 0.0
         return self.beta
 
     @property
@@ -227,15 +229,16 @@ class AccountSummary(BaseModel):
         ..., description="本專案自訂等效維持率 (%) = EquityWithLoan / MaintMarginReq * 100（與 IBKR 官方 ELV - MMR 分子一致；無部位時為 999.0）"
     )
     gross_leverage: float = Field(..., description="原始總槓桿倍數 = GrossPositionValue / NetLiquidation")
-    beta_weighted_leverage: float = Field(..., description="風險係數調整後槓桿 (Beta-Weighted Leverage)")
-    distance_to_liquidation_pct: float = Field(..., description="距離強制平倉可承受之大盤 (SPY) 跌幅百分比（缺 Beta 的持倉以保守值計算）")
+    beta_weighted_leverage: float = Field(..., description="Beta 風險調整後槓桿 = Σ(持倉市值 × Beta) / NetLiquidation（不取絕對值，保留多空方向；僅適用多頭簡化模型）")
+    distance_to_liquidation_pct: Optional[float] = Field(None, description="多頭簡化模型下距離自動平倉可承受之大盤 (SPY) 跌幅百分比；超出簡化模型時為 None")
     unprotected_positions_count: int = Field(0, description="未設定停損價的裸奔持倉檔數")
     # 第 4 項：官方值與估計值並列，不再反推各持倉保證金率
     maint_margin_source: str = Field("demo", description="maint_margin_req 的來源：ibkr（官方）/ demo（模擬計算）/ missing")
     est_maint_margin_sum: Optional[float] = Field(None, description="各持倉以假設保證金率估計的維持保證金加總")
-    # 第 3 項：Beta 涵蓋率
+    # 第 3 項：Beta 涵蓋率與多頭簡化模型適用範圍
     beta_coverage_pct: float = Field(100.0, description="有 Beta 的股票市值 ÷ 股票總市值 (%)")
     beta_missing_symbols: List[str] = Field(default_factory=list)
+    beta_model_out_of_scope: bool = Field(False, description="若含空頭股票部位或加權 Beta < 0，標示超出多頭簡化模型")
     # 補充 A 與實盤帳號保護：記錄官方核心欄位是否齊全，以及是否為模擬帳號 (D 開頭)
     official_data_complete: bool = Field(True, description="真實模式下 IBKR 官方核心欄位是否完整回傳")
     missing_official_tags: List[str] = Field(default_factory=list)
@@ -297,7 +300,7 @@ class PreTradeCheckResult(BaseModel):
     post_gross_leverage: float
     pre_beta_leverage: float
     post_beta_leverage: float
-    post_distance_to_liq_pct: float
+    post_distance_to_liq_pct: Optional[float]
     # 停損風險與修正建議
     suggested_stop_loss: Optional[float]
     stop_loss_risk_usd: Optional[float] = Field(..., description="若觸發停損單，對帳戶 NLV 的單筆折損金額")
@@ -369,7 +372,7 @@ class StressScenarioRow(BaseModel):
     status_detail: str = ""
     # 第 4 項：壓力 MMR = max(官方 + 估計變化量, 官方 × 估計比例)；校正係數 = 壓力 MMR ÷ 純估計壓力 MMR
     margin_calibration_factor: float = 1.0
-    # 第 3 項：有持倉缺 Beta 時，分別以中性值 1.0 與保守值計算，判定取較差者
+    # 第 3 項：有持倉缺 Beta 時，分別以下限 0.0（假設不為負）與樣本內參考上限計算區間，守門判定取較差端警示
     cushion_pct_neutral: Optional[float] = None
     cushion_pct_conservative: Optional[float] = None
 

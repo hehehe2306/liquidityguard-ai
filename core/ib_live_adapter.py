@@ -534,19 +534,23 @@ class LiveIBAdapter(BrokerAdapter):
         else:
             eff_margin_pct = (elv / mmr) * 100.0
 
-        beta_lev, beta_cov_pct, beta_missing = compute_beta_leverage_and_coverage(positions, nlv)
+        beta_lev, beta_cov_pct, beta_missing, out_of_scope = compute_beta_leverage_and_coverage(positions, nlv)
 
-        erosion_slope = sum(
-            p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
-            for p in positions
-            if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
-        )
-        if excess_liq <= 0 or nlv <= 0:
-            dist_liq = 0.0
-        elif erosion_slope <= 1.0:
-            dist_liq = 99.9
+        dist_liq_opt: Optional[float]
+        if out_of_scope:
+            dist_liq_opt = None
         else:
-            dist_liq = min(99.9, (excess_liq / erosion_slope) * 100.0)
+            erosion_slope = sum(
+                p.market_value_usd * p.beta_for(conservative=True) * (1.0 - p.maint_margin_rate)
+                for p in positions
+                if p.asset_class == AssetClass.STK and p.market_value_usd * p.beta_for(conservative=True) > 0
+            )
+            if excess_liq <= 0 or nlv <= 0:
+                dist_liq_opt = 0.0
+            elif erosion_slope <= 1.0:
+                dist_liq_opt = 99.9
+            else:
+                dist_liq_opt = round(max(0.0, min(99.9, (excess_liq / erosion_slope) * 100.0)), 2)
         unprotected_count = sum(1 for p in positions if p.stop_loss_price is None)
 
         return AccountSummary(
@@ -568,12 +572,13 @@ class LiveIBAdapter(BrokerAdapter):
             effective_margin_ratio_pct=round(eff_margin_pct, 2),
             gross_leverage=round(gross_lev, 2),
             beta_weighted_leverage=round(beta_lev, 2),
-            distance_to_liquidation_pct=round(max(0.0, dist_liq), 2),
+            distance_to_liquidation_pct=dist_liq_opt,
             unprotected_positions_count=unprotected_count,
             maint_margin_source="ibkr" if "MaintMarginReq" in tag_map else "missing",
             est_maint_margin_sum=round(est_mmr_sum, 2),
             beta_coverage_pct=round(beta_cov_pct, 1),
             beta_missing_symbols=beta_missing,
+            beta_model_out_of_scope=out_of_scope,
             official_data_complete=official_complete,
             missing_official_tags=missing_tags,
             is_paper_account=is_paper_account_id(acct_id),

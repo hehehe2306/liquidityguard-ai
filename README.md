@@ -22,7 +22,7 @@
 1. **模組 1：下單前「風控守門員」（Pre-Trade Risk Gatekeeper + 報價時效閘門 + IB `whatIfOrder`）**
    - **報價類型與交易時段閘門**：依 IBKR `Ticker.marketDataType`（`1` 即時、`2` 凍結、`3` 延遲、`4` 延遲凍結）、`ContractDetails.liquidHours` 交易時段與 `60 秒` 時效檢查；模擬帳戶 (`D` 開頭) 與真實帳戶分流管理，真實帳戶預設鎖定所有送單按鈕，並內建 `±1%` 限價偏離防呆確認。
    - **帳戶流動性緩衝率**：$\text{Cushion} = \frac{\text{EquityWithLoan} - \text{MaintMarginReq}}{\text{NetLiquidation}}$；等效維持率定義為 $\text{ELV} \div \text{MMR}$（本專案自訂指標，詳見 [SOURCES.md](./SOURCES.md)）。
-   - **風險係數調整後槓桿**：$\text{BetaLeverage} = \frac{|\sum V_i \cdot \beta_i|}{\text{NetLiquidation}}$（僅加總有實際 Beta 的部位，並顯示市值涵蓋率）。
+   - **風險係數調整後槓桿（多頭簡化模型）**：$\text{BetaLeverage} = \frac{\sum V_i \cdot \beta_i}{\text{NetLiquidation}}$（不取絕對值以保留多空正負方向，僅加總有實際 Beta 的部位並顯示市值涵蓋率；含空頭或加權 Beta 為負時標示「超出多頭簡化模型」）。
    - **標的市場流動性與滑價模型**：計算委託金額佔 20 日均成交額比例（$\text{Order} / \text{ADV}_{20}$）與平方根市場衝擊滑價；缺資料時明確標示「無法評估」，絕不偷偷填預設值。
    - **ATR 動態停損與安全部位反推**：依 $2 \times \text{ATR}_{14}$（14 日真實波幅簡單平均）設定停損距離，滿足自訂 `Post-Trade Cushion >= 15%` 與 `單筆最大停損折損 <= 2% NLV` 反推最大安全股數。
 
@@ -31,7 +31,7 @@
 
 3. **模組 3：持倉壓力測試與最佳化減倉器（Stress Test & De-leveraging Optimizer）**
    - **官方保證金雙公式校準**：保留單檔假設保證金率不反推竄改，壓力後維持保證金同時計算「加法基準」與「比例基準」並取較大者，使跌 `0%`、倍數 `1x` 時精確等於 IBKR 官方 `MaintMarginReq`。
-   - **缺 Beta 波動度比上界區間**：遇缺長期月資料之股票，以中性值 `1.0` 與**日線波動度比數學上界 $\sigma_i / \sigma_{\text{SPY}}$**（至少 20 日）跑兩次給出區間，取較差者判定。
+   - **缺 Beta 樣本內參考上限區間**：遇不滿 24 個完整月之股票，以下限 `0.0`（假設不為負）與**樣本內參考上限 $\sigma_i / \sigma_{\text{SPY}}$**（滿 12 個月採月線標準差比，否則採 20～60 日標準差比；非未來保證）跑兩次給出區間，並以較差端警示。
    - 依**「流動性釋放效率評分（保證金釋放率 × Beta 降險貢獻 ＋ 無停損裸奔優先 － 買賣價差滑價成本）」**排出最佳減倉清單。
 
 4. **模組 4：外匯保證金與跨幣別資金水位管理（FX & Cross-Currency Collateral）**
@@ -45,7 +45,7 @@
 | :--- | :--- | :--- |
 | **`demo` 內建示範資料** | Streamlit Community Cloud 公開展示／離線 Demo | 僅使用內建示範資料（畫面明確標示 `示範資料`），不抓取外部免費網頁個股資料；表外代號一律回傳 `缺資料`。 |
 | **`custom` 手動自訂參數** | 公開雲端試算／自訂標的與外幣折減率 | 可於側欄自由新增或覆寫任意標的之價格、Beta、ATR、ADV、價差、保證金率與外幣匯率／Haircut／年利率（標示 `自訂`）。 |
-| **`live` 本機聯網計算** | 本機 `127.0.0.1` 執行 | 透過 Yahoo 5 年月還原股價計算對 SPY 迴歸 Beta（不足 24 個月時計算日線波動度比上界 $\sigma_i/\sigma_{\text{SPY}}$），僅限本機執行。 |
+| **`live` 本機聯網計算** | 本機 `127.0.0.1` 執行 | 透過 Yahoo 已結束完整月份還原股價計算對 SPY 迴歸 Beta（不滿 24 個月時計算樣本內參考上限 $\sigma_i/\sigma_{\text{SPY}}$），僅限本機執行。 |
 
 ---
 

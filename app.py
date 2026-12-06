@@ -477,16 +477,26 @@ ex_cls = "sub-good" if summary.excess_liquidity > max(0.0, summary.net_liquidati
 mmr_src_txt = "IBKR官方" if summary.maint_margin_source == "ibkr" else "模擬估算"
 
 beta_low_cov = summary.beta_coverage_pct < 80.0
-beta_val_cls = "kpi-val-muted" if beta_low_cov else "kpi-val"
-if beta_low_cov:
+beta_val_cls = "kpi-val-muted" if (beta_low_cov or summary.beta_model_out_of_scope) else "kpi-val"
+if summary.beta_model_out_of_scope:
+    lev_cls = "sub-warn"
+    lev_sub = "⚠️ 超出多頭簡化模型 (含空頭/負Beta)"
+elif beta_low_cov:
     lev_cls = "sub-warn"
     lev_sub = f"⚠️ 資料不足 (涵蓋 {summary.beta_coverage_pct:.0f}%)"
 else:
     lev_cls = "sub-bad" if summary.beta_weighted_leverage > 2.2 else ("sub-warn" if summary.beta_weighted_leverage > 1.5 else "sub-neutral")
     lev_sub = f"原始槓桿 {summary.gross_leverage:.2f}x · 涵蓋 {summary.beta_coverage_pct:.0f}%"
 
-dist_str = "無強平風險 (>95%)" if summary.distance_to_liquidation_pct >= 95.0 else f"SPY -{summary.distance_to_liquidation_pct:.1f}%"
-dist_cls = "sub-good" if summary.distance_to_liquidation_pct >= 25.0 else ("sub-warn" if summary.distance_to_liquidation_pct >= 12.0 else "sub-bad")
+if summary.distance_to_liquidation_pct is None:
+    dist_str = "超出簡化模型"
+    dist_cls = "sub-warn"
+elif summary.distance_to_liquidation_pct >= 95.0:
+    dist_str = "無強平風險 (>95%)"
+    dist_cls = "sub-good"
+else:
+    dist_str = f"SPY -{summary.distance_to_liquidation_pct:.1f}%"
+    dist_cls = "sub-good" if summary.distance_to_liquidation_pct >= 25.0 else ("sub-warn" if summary.distance_to_liquidation_pct >= 12.0 else "sub-bad")
 stop_cls = "sub-bad" if summary.unprotected_positions_count > 0 else "sub-good"
 stop_tag = "⚠️ 需補掛保護停損" if summary.unprotected_positions_count > 0 else "🟢 全數受停損保護"
 
@@ -585,7 +595,7 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
                             else (
                                 f"{p.beta:.2f} ({source_label(p.beta_source)})"
                                 if p.has_beta
-                                else f"缺資料 (保守上界 {p.beta_conservative or market_data.default_conservative_beta:.2f})"
+                                else f"無 Beta (參考上限 {p.beta_conservative or market_data.default_conservative_beta:.2f})"
                             )
                         ),
                         "估計維持保證金 (假設比例)": f"${p.maint_margin_req_usd:,.0f} ({p.maint_margin_rate*100:.0f}%)",

@@ -463,12 +463,17 @@ class LiquidityGuardCopilot:
         cushion_pct = acct["cushion"] * 100.0
         health_icon = "🟢" if cushion_pct >= 15 else ("🟡" if cushion_pct >= 10 else "🔴")
 
+        dist_acct_txt = (
+            f"多頭簡化模型下距離自動平倉可承受 SPY 下跌 `{acct['distance_to_liquidation_pct']:.1f}%`"
+            if acct.get("distance_to_liquidation_pct") is not None
+            else "含空頭或負向部位，超出多頭破線距離簡化模型"
+        )
         lines = [
             f"### 📊 IBKR 帳戶資金流動性全方位健檢報告（{health_icon} Cushion `{cushion_pct:.1f}%`）",
             "",
             f"- **淨清算價值 (NLV)**：`${acct['net_liquidation']:,.0f}` ｜ **維持保證金 (MMR)**：`${acct['maint_margin_req']:,.0f}`（來源：`{acct.get('maint_margin_source', 'demo')}`）",
-            f"- **超額流動性 (Excess Liquidity)**：**`${acct['excess_liquidity']:,.0f}`**（距離自動平倉可承受 SPY 下跌 `{acct['distance_to_liquidation_pct']:.1f}%`）",
-            f"- **原始總槓桿 vs. Beta 風險係數槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:.2f}x`**（Beta 涵蓋率 `{acct.get('beta_coverage_pct', 100.0):.1f}%`）",
+            f"- **超額流動性 (Excess Liquidity)**：**`${acct['excess_liquidity']:,.0f}`**（{dist_acct_txt}）",
+            f"- **原始總槓桿 vs. 多頭 Beta 加權槓桿**：`{acct['gross_leverage']:.2f}x` vs. **`{acct['beta_weighted_leverage']:+.2f}x`**（Beta 涵蓋率 `{acct.get('beta_coverage_pct', 100.0):.1f}%`）",
             f"- **未掛設停損單之裸奔持倉**：`{acct['unprotected_positions_count']} 檔`",
             "",
             "#### 🌪️ 持倉壓力測試與減倉試算排序",

@@ -17,6 +17,7 @@ from core.market_data import (
     MarketDataProvider,
     compute_ols_beta,
     compute_volatility_ratio_upper_bound,
+    filter_completed_months,
 )
 from core.models import (
     AccountSummary,
@@ -365,7 +366,39 @@ def test_item5_missing_fx_and_haircut_not_fabricated_and_negative_nlv() -> None:
 
     # 補充 A：帳戶淨值為負數時，cushion 為 -1.0 (-100%)，不被 max(nlv, 1.0) 扭曲
     neg_ccy = [CurrencyBalance(currency="USD", cash_balance=-50_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
-    neg_pos = [Position(symbol="SPY", asset_class=AssetClass.STK, quantity=50, avg_cost=600.0, market_price=500.0)]  # +$25,000 -> NLV = -$25,000
+    neg_pos = [Position(symbol="SPY", asset_class=AssetClass.STK, quantity=50, avg_cost=600.0, market_price=500.0, beta=1.0)]  # +$25,000 -> NLV = -$25,000
     neg_sum = compute_account_summary_from_holdings("DU_NEG", "Neg", False, neg_pos, neg_ccy)
     assert neg_sum.net_liquidation == -25_000.0
     assert neg_sum.cushion == -1.0
+
+
+# ======================================================================
+# 折衷方案 C 測試：剔除未結束當月、不取絕對值並標示多頭簡化模型、缺 Beta 下限為 0
+# ======================================================================
+def test_option_c_completed_months_signed_beta_and_zero_lower_bound() -> None:
+    # 1. 剔除尚未結束的當月 ('2026-12')，僅保留已完整結束的月份
+    raw_months = {"2026-10": 100.0, "2026-11": 105.0, "2026-12": 108.0}
+    filtered = filter_completed_months(raw_months, current_ym="2026-12")
+    assert "2026-12" not in filtered
+    assert set(filtered.keys()) == {"2026-10", "2026-11"}
+
+    # 2. 不取絕對值：做空股票組合之 beta_weighted_leverage 為負數，且標示超出多頭簡化模型 (distance_to_liquidation_pct=None)
+    short_pos = [
+        Position(
+            symbol="NVDA", asset_class=AssetClass.STK, quantity=-100, avg_cost=140.0, market_price=140.0,
+            beta=1.8, beta_source="demo", beta_conservative=1.8, atr_14=5.0, adv_usd=10e9, spread_bps=1.0,
+        )
+    ]
+    ccy = [CurrencyBalance(currency="USD", cash_balance=50_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    short_sum = compute_account_summary_from_holdings("DU_SHORT", "ShortTest", False, short_pos, ccy)
+    assert short_sum.beta_weighted_leverage < 0.0
+    assert short_sum.beta_model_out_of_scope is True
+    assert short_sum.distance_to_liquidation_pct is None
+
+    # 3. 缺 Beta 時下限為 0.0（假設不為負，不再填入矛盾的 1.0 中性預設值），上限為樣本內參考上限
+    miss_p = Position(
+        symbol="NEWIPO", asset_class=AssetClass.STK, quantity=10, avg_cost=50.0, market_price=50.0,
+        beta=0.0, beta_source="missing", beta_conservative=2.4,
+    )
+    assert miss_p.beta_for(conservative=False) == 0.0
+    assert miss_p.beta_for(conservative=True) == 2.4

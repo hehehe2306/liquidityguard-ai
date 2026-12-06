@@ -2,7 +2,7 @@
 
 支援三種資料來源模式（皆明確標記每個欄位的來源，拿不到就是 None，絕不偷偷補捏造預設值）：
 1. demo   : 內建示範資料（適合離線展示與雲端公開版；表外代號回傳 missing，不捏造 Beta=1.35）
-2. live   : 本機聯網計算（Yahoo 還原股價迴歸 Beta、日線波動度比上界 σ_i/σ_SPY、14 日簡單平均 ATR、20 日均成交額）
+2. live   : 本機聯網計算（Yahoo 已結束完整月份還原股價迴歸 Beta、樣本內參考上限 σ_i/σ_SPY、14 日簡單平均 ATR、20 日均成交額）
 3. custom : 使用者自訂參數（可手動設定或覆寫任意標的與幣別之價格、Beta、ATR、ADV、價差、保證金率與外幣折減率/利率）
 """
 
@@ -31,7 +31,7 @@ class AssetRiskProfile:
     init_margin_rate: float          # 假設初始保證金率（IBKR 無單檔公開查詢 API，一律標為 assumption 或 custom）
     maint_margin_rate: float         # 假設維持保證金率（IBKR 無單檔公開查詢 API，一律標為 assumption 或 custom）
     beta_source: str = "demo"        # demo / yahoo / ibkr / custom / missing / not_applicable
-    beta_conservative: Optional[float] = None  # 缺 Beta 時之保守值（優先用波動度比上界 σ_i/σ_SPY，不足 20 日用自訂保守值）
+    beta_conservative: Optional[float] = None  # 缺 Beta 時之樣本內參考上限 σ_i/σ_SPY（僅界住該段樣本，不足時退回自訂保守假設）
     beta_note: str = ""
     beta_r2: Optional[float] = None
     as_of: Optional[datetime] = None
@@ -39,10 +39,10 @@ class AssetRiskProfile:
 
     @property
     def effective_beta_neutral(self) -> float:
-        """計算用中性 Beta：外匯為 0.0，有值用原值，缺值時中性值為 1.0。"""
+        """計算用基準 Beta：外匯為 0.0，有值用原值，缺值時區間下限以 0.0 計（假設不為負，不填 1.0 預設值）。"""
         if self.asset_class == AssetClass.CASH:
             return 0.0
-        return self.beta if self.beta is not None else 1.0
+        return self.beta if self.beta is not None else 0.0
 
 
 def _demo_profile(
@@ -111,6 +111,15 @@ DEFAULT_ASSET_CATALOG: Dict[str, AssetRiskProfile] = {
 }
 
 
+def filter_completed_months(
+    prices_by_ym: Dict[str, float],
+    current_ym: Optional[str] = None,
+) -> Dict[str, float]:
+    """剔除尚未收盤結束的當月資料（例如 2026-12-06 執行時剔除 '2026-12'），只保留已完整結束的月底還原收盤價。"""
+    cutoff = current_ym or datetime.now(timezone.utc).strftime("%Y-%m")
+    return {ym: px for ym, px in prices_by_ym.items() if ym < cutoff}
+
+
 def compute_volatility_ratio_upper_bound(
     asset_daily_closes: Dict[str, float],
     spy_daily_closes: Dict[str, float],
@@ -118,9 +127,9 @@ def compute_volatility_ratio_upper_bound(
     max_days: int = 60,
 ) -> Tuple[Optional[float], int]:
     """
-    計算個股相對 SPY 的日報酬波動度比 σ_i / σ_SPY。
-    依定義 β = ρ · (σ_i / σ_SPY)，因 |ρ| <= 1，故 |β| <= σ_i / σ_SPY 為數學嚴格上界。
-    只要有至少 20 個重疊交易日（最多取最近 60 個報酬日）即可計算。
+    計算個股相對 SPY 的樣本內波動度比參考上限 σ_i / σ_SPY。
+    在同一段樣本內 β = ρ · (σ_i / σ_SPY) 且 |ρ| <= 1，故 |β| <= σ_i / σ_SPY；
+    注意：此值僅界住該段歷史樣本內的估計值，並非未來 Beta 的保證。
     """
     common_dates = sorted(set(asset_daily_closes.keys()) & set(spy_daily_closes.keys()))
     if len(common_dates) < min_days + 1:
@@ -504,7 +513,7 @@ class MarketDataProvider:
                     out[m_key] = float(ac)
         except Exception:
             pass
-        return out
+        return filter_completed_months(out)
 
     def _fetch_live_profile(self, sym: str) -> AssetRiskProfile:
         is_fx = "." in sym and len(sym) == 7
@@ -582,11 +591,12 @@ class MarketDataProvider:
                 },
             )
 
-        # 計算 Beta：先嘗試 5 年月還原股價對 SPY 迴歸（>=24 個月）；不足時設為 missing，並計算日線波動度比上界 σ_i/σ_SPY
+        # 計算 Beta：先取已結束完整月份還原股價對 SPY 迴歸（>=24 個月）；
+        # 不足 24 個月時設為 missing，若滿 12 個月優先算月線樣本內參考上限（頻率一致），否則算 20~60 日樣本內參考上限
         beta_val: Optional[float] = None
         beta_src = "missing"
         beta_cons: float = self.default_conservative_beta
-        beta_note = f"資料不足 20 日（保守值採自訂假設 {self.default_conservative_beta:.2f}）"
+        beta_note = f"資料不足 20 日（參考上限採自訂假設 {self.default_conservative_beta:.2f}）"
         beta_r2: Optional[float] = None
 
         if sym == "SPY":
@@ -605,15 +615,21 @@ class MarketDataProvider:
                     beta_src = "yahoo"
                     beta_cons = ols_b
                     beta_r2 = r2
-                    beta_note = f"月還原股價對 SPY ({n_m} 個月, R²={r2:.2f})"
+                    beta_note = f"已結束完整月還原股價對 SPY ({n_m} 個月, R²={r2:.2f})"
+                else:
+                    # 若有 12~23 個完整月份，優先以同頻率月報酬標準差比作為樣本內參考上限
+                    m_ub, n_m_ub = compute_volatility_ratio_upper_bound(sym_monthly, spy_monthly, min_days=12, max_days=24)
+                    if m_ub is not None:
+                        beta_cons = m_ub
+                        beta_note = f"不滿 24 個月；樣本內參考上限 σ_i/σ_SPY = {m_ub:.2f} (月報酬 {n_m_ub} 個月，非未來保證)"
 
-            if beta_val is None and daily_by_date:
+            if beta_val is None and "月報酬" not in beta_note and daily_by_date:
                 spy_daily = self._get_spy_daily_closes()
                 if spy_daily:
                     vol_ub, n_d = compute_volatility_ratio_upper_bound(daily_by_date, spy_daily, min_days=20, max_days=60)
                     if vol_ub is not None:
                         beta_cons = vol_ub
-                        beta_note = f"缺長期月資料；保守值採波動度比上界 σ_i/σ_SPY = {vol_ub:.2f} ({n_d} 日)"
+                        beta_note = f"缺長期月資料；樣本內參考上限 σ_i/σ_SPY = {vol_ub:.2f} (日報酬 {n_d} 日，非未來保證)"
 
         init_m = self._demo_catalog[sym].init_margin_rate if sym in self._demo_catalog else 0.25
         maint_m = self._demo_catalog[sym].maint_margin_rate if sym in self._demo_catalog else 0.25

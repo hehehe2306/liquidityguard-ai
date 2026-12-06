@@ -417,9 +417,13 @@ class PreTradeRiskGatekeeper:
                 )
             elif post_cushion_pct < self.hard_min_cushion_pct:
                 verdict = RiskVerdict.REJECT
+                dist_note = (
+                    f"，多頭簡化模型下大盤若回檔 {post_summary.distance_to_liquidation_pct:.1f}% 即可能觸發自動平倉"
+                    if post_summary.distance_to_liquidation_pct is not None
+                    else "（持倉含空頭或負向部位，超出多頭破線距離簡化模型）"
+                )
                 reasons.append(
-                    f"【觸及本專案紅線門檻】成交後 Cushion 僅剩 {post_cushion_pct:.1f}%（低於本專案自訂紅線 {self.hard_min_cushion_pct:.0f}%，且已達 IBKR 10% 系統提醒區間），"
-                    f"大盤若回檔 {post_summary.distance_to_liquidation_pct:.1f}% 即可能觸發自動平倉！"
+                    f"【觸及本專案紅線門檻】成交後 Cushion 僅剩 {post_cushion_pct:.1f}%（低於本專案自訂紅線 {self.hard_min_cushion_pct:.0f}%，且已達 IBKR 10% 系統提醒區間）{dist_note}！"
                 )
             elif post_cushion_pct < self.min_safe_cushion_pct:
                 verdict = RiskVerdict.WARNING
@@ -433,7 +437,14 @@ class PreTradeRiskGatekeeper:
                     verdict = RiskVerdict.WARNING
                 cons_b = prof.beta_conservative or market_data.default_conservative_beta
                 reasons.append(
-                    f"【Beta 無法評估】標的缺少長期歷史 Beta（{prof.beta_note}）；距離強平跌幅已改採保守值 {cons_b:.2f} 估算。"
+                    f"【Beta 無法評估】標的缺少滿 24 個月歷史資料（{prof.beta_note}）；壓力區間上限採用樣本內參考上限 {cons_b:.2f}。"
+                )
+            elif post_summary.beta_model_out_of_scope:
+                if verdict == RiskVerdict.PASS and abs(post_summary.beta_weighted_leverage) > self.max_beta_leverage:
+                    verdict = RiskVerdict.WARNING
+                reasons.append(
+                    f"【超出多頭簡化模型】成交後組合含空頭或加權 Beta 為負 ({post_summary.beta_weighted_leverage:+.2f}x)，"
+                    f"風險方向為大盤上漲而非下跌，不輸出大盤下跌破線距離。"
                 )
             elif post_summary.beta_weighted_leverage > self.max_beta_leverage:
                 if verdict != RiskVerdict.REJECT and post_summary.beta_weighted_leverage > self.max_beta_leverage * 1.25:
@@ -441,8 +452,8 @@ class PreTradeRiskGatekeeper:
                 elif verdict == RiskVerdict.PASS:
                     verdict = RiskVerdict.WARNING
                 reasons.append(
-                    f"【風險係數槓桿過高】標的 Beta 為 {(prof.beta or 0.0):.2f}，成交後已涵蓋部位之 Beta 加權槓桿升至 "
-                    f"{post_summary.beta_weighted_leverage:.2f}x（超過自訂上限 {self.max_beta_leverage:.1f}x），切勿因短線漲跌動能盲目重倉！"
+                    f"【風險係數槓桿過高】標的 Beta 為 {(prof.beta or 0.0):.2f}，成交後已涵蓋部位之多頭 Beta 加權槓桿升至 "
+                    f"{post_summary.beta_weighted_leverage:.2f}x（超過自訂上限 {self.max_beta_leverage:.1f}x）！"
                 )
 
             if stop_loss_risk_pct_nlv is None:
@@ -496,9 +507,13 @@ class PreTradeRiskGatekeeper:
                     f"上限為 {max_safe_qty:,.0f}（目前輸入為 {proposal.quantity:,.0f}）。"
                 )
             elif verdict == RiskVerdict.PASS:
+                dist_ok_txt = (
+                    f"，多頭簡化模型下距離自動平倉線可承受 SPY 跌幅約 {post_summary.distance_to_liquidation_pct:.1f}%"
+                    if post_summary.distance_to_liquidation_pct is not None
+                    else ""
+                )
                 reasons.append(
-                    f"符合自訂流動性與風險門檻：下單後 Cushion 為 {post_cushion_pct:.1f}%，"
-                    f"距離自動平倉線可承受 SPY 跌幅約 {post_summary.distance_to_liquidation_pct:.1f}%。"
+                    f"符合自訂流動性與風險門檻：下單後 Cushion 為 {post_cushion_pct:.1f}%{dist_ok_txt}。"
                 )
 
             if verdict == RiskVerdict.PASS:
