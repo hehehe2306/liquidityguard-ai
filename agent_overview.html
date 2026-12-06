@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LiquidityGuard AI — Agent 運作流程圖與四大設計要素（指示・背景資訊・記憶・排程）</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c2e;
+      --surface-alt: #0f172a;
+      --border: #23324d;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.15);
+      --red: #f87171;
+      --code-bg: #1e293b;
+    }
+    body.light {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.10);
+      --amber: #b45309;
+      --amber-soft: rgba(180, 83, 9, 0.12);
+      --red: #dc2626;
+      --code-bg: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 18px 48px;
+      font-family: "Microsoft JhengHei", "PingFang TC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 1160px; margin: 0 auto; }
+    .header-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent);
+      margin-right: 8px;
+    }
+    h1 { font-size: 22px; margin: 8px 0 6px; letter-spacing: 0.2px; }
+    h2 { font-size: 18px; margin: 0 0 4px; }
+    .sub { font-size: 13.5px; color: var(--muted); margin: 0; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      transition: all 0.15s ease;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #082f49;
+    }
+    body.light .btn.active { color: #ffffff; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 22px;
+      margin-bottom: 20px;
+    }
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+      margin: 14px 0 12px;
+      padding-bottom: 4px;
+    }
+    svg { width: 100%; min-width: 820px; height: auto; display: block; }
+    .flow-node { cursor: pointer; transition: opacity 0.15s; }
+    .flow-node:hover { opacity: 0.92; }
+    .inspector {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-size: 14px;
+    }
+    .inspector-title { font-weight: 700; color: var(--accent); margin-bottom: 4px; }
+    .inspector-code {
+      margin-top: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-family: Consolas, Monaco, monospace;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 820px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .pillar-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .pillar-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pillar-title { font-size: 16.5px; font-weight: 700; }
+    .file-tag {
+      font-family: Consolas, Monaco, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--code-bg);
+      color: var(--accent);
+    }
+    ul.clean { margin: 0; padding-left: 19px; font-size: 13.8px; }
+    ul.clean li { margin-bottom: 8px; }
+    code {
+      font-family: Consolas, Monaco, monospace;
+      font-size: 12.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--code-bg);
+    }
+    .status-ok {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+      margin-right: 4px;
+    }
+    .status-plan {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--amber-soft);
+      color: var(--amber);
+      margin-right: 4px;
+    }
+    details {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-top: 10px;
+      font-size: 13px;
+    }
+    summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 12.5px;
+      margin: 10px 0 2px;
+      color: var(--text);
+    }
+    @media print {
+      body { background: #fff; color: #000; padding: 0; }
+      .toolbar { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- Top Header -->
+    <header class="header-card">
+      <div>
+        <div>
+          <span class="badge">期末專題 Agent 設計總覽</span>
+          <span style="font-size:13px; color:var(--muted);">趙若軒｜113801517｜生醫三</span>
+        </div>
+        <h1>🛡️ LiquidityGuard AI — Agent 運作流程圖與四大設計要素</h1>
+        <p class="sub">
+          核心架構：AI 負責語意解析與流程調度；保證金、維持率與風險係數 100% 由確定性 Python 工具精算並標明資料來源（不提供個人化投資建議）。
+        </p>
+      </div>
+      <div class="toolbar">
+        <button class="btn active" id="btn-all" onclick="filterSection('all')">顯示全部</button>
+        <button class="btn" id="btn-flow" onclick="filterSection('flow')">只看流程圖</button>
+        <button class="btn" id="btn-pillars" onclick="filterSection('pillars')">只看四大要素</button>
+        <button class="btn" onclick="toggleTheme()">🌗 切換淺色／深色</button>
+      </div>
+    </header>
+
+    <!-- Section 1: Interactive Agent Flowchart -->
+    <section class="panel" id="panel-flow">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div>
+          <h2>一、Agent 端到端運作流程圖（點擊任一節點檢視程式實作與防呆閘門）</h2>
+          <p class="sub">涵蓋「使用者輸入 ➔ 背景與記憶載入 ➔ 指示約束推論 ➔ 7 大量化工具迴圈 ➔ 條件試算與人工最終簽核」</p>
+        </div>
+        <span style="font-size:12.5px; color:var(--accent);">👆 點擊圖中方塊可切換下方技術細節</span>
+      </div>
+
+      <div class="svg-wrap">
+        <svg viewBox="0 0 1040 340" aria-label="Agent Flowchart">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+            </marker>
+            <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            </marker>
+          </defs>
+
+          <!-- Main Horizontal Connectors -->
+          <line x1="168" y1="86" x2="198" y2="86" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+          <line x1="358" y1="86" x2="388" y2="86" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+          <line x1="560" y1="86" x2="590" y2="86" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+          <line x1="772" y1="86" x2="802" y2="86" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+
+          <!-- Multi-turn Tool Loop -->
+          <path d="M 681 138 L 681 176 L 474 176 L 474 138" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-blue)" />
+          <text x="578" y="170" text-anchor="middle" font-size="12" fill="#38bdf8" font-weight="600">Function Calling 多輪迴圈（最多 6 輪）＋ 寫入 audit_logs</text>
+
+          <!-- Vertical Connectors to Engines & Approval Gate -->
+          <line x1="681" y1="138" x2="681" y2="216" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+          <line x1="914" y1="138" x2="914" y2="216" stroke="#64748b" stroke-width="2.2" marker-end="url(#arr)" />
+
+          <!-- Node 0 -->
+          <g class="flow-node" onclick="pickNode(0)">
+            <rect id="nd-0" x="14" y="34" width="154" height="104" rx="11" fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="2.8" />
+            <text x="91" y="60" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">① 輸入與事件觸發</text>
+            <text x="91" y="83" text-anchor="middle" font-size="12" fill="var(--muted)">自然語言提問／快捷鍵</text>
+            <text x="91" y="101" text-anchor="middle" font-size="12" fill="var(--muted)">或 5 大分頁滑桿調整</text>
+            <text x="91" y="123" text-anchor="middle" font-size="12" fill="var(--accent)">app.py</text>
+          </g>
+
+          <!-- Node 1 -->
+          <g class="flow-node" onclick="pickNode(1)">
+            <rect id="nd-1" x="200" y="34" width="158" height="104" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="279" y="60" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">② 讀取背景與記憶</text>
+            <text x="279" y="83" text-anchor="middle" font-size="12" fill="var(--muted)">對話歷史・自訂參數</text>
+            <text x="279" y="101" text-anchor="middle" font-size="12" fill="var(--muted)">TWS / 模擬帳本快照</text>
+            <text x="279" y="123" text-anchor="middle" font-size="12" fill="var(--accent)">session_state · Adapter</text>
+          </g>
+
+          <!-- Node 2 -->
+          <g class="flow-node" onclick="pickNode(2)">
+            <rect id="nd-2" x="390" y="34" width="170" height="104" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="475" y="60" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">③ 指示約束與推論</text>
+            <text x="475" y="83" text-anchor="middle" font-size="12" fill="var(--muted)">Gemini / Claude API</text>
+            <text x="475" y="101" text-anchor="middle" font-size="12" fill="var(--muted)">或確定性規則引擎</text>
+            <text x="475" y="123" text-anchor="middle" font-size="12" fill="var(--accent)">prompts · copilot.py</text>
+          </g>
+
+          <!-- Node 3 -->
+          <g class="flow-node" onclick="pickNode(3)">
+            <rect id="nd-3" x="592" y="34" width="180" height="104" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="682" y="60" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">④ 7 個量化工具調度</text>
+            <text x="682" y="83" text-anchor="middle" font-size="12" fill="var(--muted)">嚴禁 AI 自行心算數字</text>
+            <text x="682" y="101" text-anchor="middle" font-size="12" fill="var(--muted)">逐欄位附帶來源標籤</text>
+            <text x="682" y="123" text-anchor="middle" font-size="12" fill="var(--accent)">agent/tools.py</text>
+          </g>
+
+          <!-- Node 4 -->
+          <g class="flow-node" onclick="pickNode(4)">
+            <rect id="nd-4" x="804" y="34" width="222" height="104" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="915" y="60" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">⑤ 條件試算輸出（非建議）</text>
+            <text x="915" y="83" text-anchor="middle" font-size="12" fill="var(--muted)">綠燈 / 黃燈 / 紅燈 / 停用</text>
+            <text x="915" y="101" text-anchor="middle" font-size="12" fill="var(--muted)">「依自訂門檻，上限為 N」</text>
+            <text x="915" y="123" text-anchor="middle" font-size="12" fill="var(--green)">不提供個人化投資建議</text>
+          </g>
+
+          <!-- Node 5: Engines -->
+          <g class="flow-node" onclick="pickNode(5)">
+            <rect id="nd-5" x="390" y="218" width="382" height="100" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="581" y="244" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">⑥ 底層四大確定性風控模組（core/*.py）</text>
+            <text x="581" y="268" text-anchor="middle" font-size="12" fill="var(--muted)">守門員（報價類型 1~4・交易時段・60s 閘門）｜ 網格破網模擬</text>
+            <text x="581" y="288" text-anchor="middle" font-size="12" fill="var(--muted)">壓力測試（保證金雙公式取大・樣本內參考上限）｜ 外匯跨幣別管理</text>
+          </g>
+
+          <!-- Node 6: Approval Gate -->
+          <g class="flow-node" onclick="pickNode(6)">
+            <rect id="nd-6" x="804" y="218" width="222" height="100" rx="11" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2" />
+            <text x="915" y="244" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">⑦ 人工最終簽核閘門</text>
+            <text x="915" y="268" text-anchor="middle" font-size="12" fill="var(--muted)">待審批卡超過 60s 強制重審</text>
+            <text x="915" y="288" text-anchor="middle" font-size="12" fill="var(--amber)">±1% 限價防呆・真實帳戶鎖單</text>
+          </g>
+        </svg>
+      </div>
+
+      <div class="inspector">
+        <div class="inspector-title" id="insp-title">① 輸入與事件觸發（app.py）</div>
+        <div id="insp-body">使用者可在對話框輸入自然語言交易想法（例如：「NVDA 急拉想追買 450 股」）、點擊 4 組展示快捷指令，或直接在戰情室 5 大分頁調整滑桿與自訂參數觸發即時試算。</div>
+        <div class="inspector-code" id="insp-code">對應檔案：app.py（Tab 1 對話區、Tab 2~5 量化試算表單）</div>
+      </div>
+    </section>
+
+    <!-- Section 2: 4 Pillars -->
+    <section id="panel-pillars">
+      <div style="margin-bottom: 12px;">
+        <h2>二、Agent 四大核心要素對照（指示・背景資訊・記憶・排程）</h2>
+        <p class="sub">逐項對應專案原始碼位置，並誠實區分「已實作功能」與「設計邊界／後續規劃」</p>
+      </div>
+
+      <div class="grid-2">
+
+        <!-- 1. Instructions -->
+        <div class="pillar-card">
+          <div class="pillar-head">
+            <div class="pillar-title">📜 1. 指示（Instructions）</div>
+            <span class="file-tag">agent/prompts.py · tools.py</span>
+          </div>
+          <ul class="clean">
+            <li><span class="status-ok">已實作</span><b>客觀職責定位：</b>移除虛構「15 年華爾街經驗」人設，明確定義為「依據量化工具回傳數字解釋 IBKR 帳戶流動性與保證金風險的輔助助理」。</li>
+            <li><span class="status-ok">已實作</span><b>拒絕動能追高：</b>遇到因「價格漲跌加速度」想重倉追價時，強制轉向檢視 <code>Excess Liquidity</code>、<code>Cushion</code>、<code>Beta</code> 與 <code>ATR(14)</code>。</li>
+            <li><span class="status-ok">已實作</span><b>零心算與誠實揭露：</b>嚴禁 AI 自行心算保證金或編造缺漏數字；工具回傳 <code>None</code> 或 <code>UNAVAILABLE</code> 時必須如實告知「缺資料／無法評估」。</li>
+            <li><span class="status-ok">已實作</span><b>不提供個人化投資建議：</b>禁止「建議買賣／建議下調股數」語氣，統一輸出條件試算結果（如：<code>依自訂門檻，上限為 0</code>）。</li>
+            <li><span class="status-ok">已實作</span><b>區分官方與自訂門檻：</b>明辨 IBKR 官方強平線（<code>Excess Liquidity &lt; $0</code>）與本專案自訂警戒燈號（<code>15% / 10%</code>、<code>ELV ÷ MMR</code>）。</li>
+          </ul>
+          <details>
+            <summary>展開檢視實際系統提示詞摘要（CRO_SYSTEM_PROMPT）</summary>
+            <pre>1. 拒絕單純看價格漲跌加速度（聚焦 Excess Liquidity、Cushion、Beta & ATR）
+2. 區分 IBKR 官方規則（Excess Liquidity &lt; 0 自動平倉）與本專案自訂 15%/10% 警戒燈號
+3. 四大維度嚴禁自行心算，必須呼叫 7 個工具並如實標示缺資料
+4. Human-in-the-Loop：僅能透過 stage_order_for_approval 送至前端待審批卡
+5. 不提供個人化投資建議：一律表述為「依自訂門檻／公式算出之條件試算結果」</pre>
+          </details>
+        </div>
+
+        <!-- 2. Background Context -->
+        <div class="pillar-card">
+          <div class="pillar-head">
+            <div class="pillar-title">🌐 2. 背景資訊（Background / Context）</div>
+            <span class="file-tag">ib_live_adapter.py · market_data.py · SOURCES.md</span>
+          </div>
+          <ul class="clean">
+            <li><span class="status-ok">已實作</span><b>即時券商帳本快照：</b>連線 TWS Port <code>7497</code> 即時讀取官方 <code>NetLiquidation</code>、<code>EquityWithLoanValue</code>、<code>MaintMarginReq</code> 與多幣別 <code>ExchangeRate</code>；缺核心官方欄位即停用審查，絕不偷補估計值。</li>
+            <li><span class="status-ok">已實作</span><b>報價類型與交易時段脈絡：</b>透過 <code>reqMarketDataType(4)</code> 與 <code>ContractDetails.liquidHours</code> 取得報價等級（<code>1</code> 即時～<code>4</code> 延遲凍結）與是否在開盤時段，並區分 <code>D</code> 開頭模擬倉與真實帳戶。</li>
+            <li><span class="status-ok">已實作</span><b>三種風險資料模式：</b>
+              <code>demo</code>（內建示範資料，供雲端公開展示）、
+              <code>live</code>（本機抓 Yahoo 已結束完整月還原價算 OLS Beta 與樣本內參考上限 <code>σ_i/σ_SPY</code>）、
+              <code>custom</code>（側欄手動自訂標的與外幣折減率／利率）。
+            </li>
+            <li><span class="status-ok">已實作</span><b>逐欄位來源標籤：</b>每個數值均帶 <code>ibkr / yahoo / demo / custom / assumption / missing</code> 標籤，規則連結集中於 <code>SOURCES.md</code>。</li>
+          </ul>
+        </div>
+
+        <!-- 3. Memory -->
+        <div class="pillar-card">
+          <div class="pillar-head">
+            <div class="pillar-title">🧠 3. 記憶（Memory）</div>
+            <span class="file-tag">st.session_state · copilot.py</span>
+          </div>
+          <ul class="clean">
+            <li><span class="status-ok">已實作</span><b>短期多輪對話記憶（Session 級）：</b><code>st.session_state.chat_messages</code> 保存當次對話上下文（Claude 傳入最近 8 輪；Gemini 透過 <code>previous_interaction_id</code> 延續對話狀態）。</li>
+            <li><span class="status-ok">已實作</span><b>工具呼叫稽核記憶（Turn 級）：</b><code>executor.audit_logs</code> 完整記錄每次呼叫的工具名稱、輸入參數與原始回傳 JSON，直接附於每則回覆下方供老師展開查核。</li>
+            <li><span class="status-ok">已實作</span><b>待審批時效與自訂覆寫記憶：</b><code>pending_orders</code> 保存建立當下之 <code>quote_received_at</code> 時間戳記；記憶體快取保存使用者自訂參數與當日（UTC 日期）Yahoo 歷史序列。</li>
+            <li><span class="status-plan">設計邊界</span><b>不跨次持久化舊帳務：</b>刻意不將昨日持倉或保證金存入本地資料庫；每次啟動強制重新向 TWS 或模擬劇本同步當下真實帳本，避免過期記憶誤導風控判斷。</li>
+          </ul>
+        </div>
+
+        <!-- 4. Scheduling -->
+        <div class="pillar-card">
+          <div class="pillar-head">
+            <div class="pillar-title">⏱️ 4. 排程與觸發（Scheduling / Triggers）</div>
+            <span class="file-tag">ib_live_adapter.py · risk_engine.py</span>
+          </div>
+          <ul class="clean">
+            <li><span class="status-ok">已實作</span><b>常駐背景通訊執行緒：</b><code>LiveIBAdapter</code> 啟動獨立常駐 daemon thread（<code>IBKR-AsyncLoop</code>）維持 TWS Socket 連線與帳戶訂閱，解決 Streamlit 畫面重繪切換執行緒導致斷線的問題。</li>
+            <li><span class="status-ok">已實作</span><b>60 秒時效閘門與送單前複檢：</b>下單守門審查、AI 待審批卡與送出按鈕點擊瞬間，皆即時檢查 <code>age_seconds &lt;= 60s</code>；逾時自動鎖定並改為「🔄 重新審查報價」。</li>
+            <li><span class="status-ok">已實作</span><b>跨日按需快取更新：</b>歷史月／日 K 線綁定抓取日期 <code>(today, profile)</code>，跨日首次查詢時自動重新抓取。</li>
+            <li><span class="status-plan">後續規劃</span><b>無人值守定時巡檢推播（尚未實作）：</b>本系統定位為「下單前互動式風控戰情室（Event-Driven）」；美股開盤每分鐘背景排程巡檢與 Telegram／Line 告警推播列於簡報第 11 頁後續改進（每日唯讀定時驗算排程由另一獨立專案「稽查助理」負責）。</li>
+          </ul>
+        </div>
+
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODES = [
+      {
+        title: "① 輸入與事件觸發（app.py）",
+        body: "使用者可在對話框輸入自然語言交易想法（例如：「NVDA 急拉想追買 450 股」）、點擊 4 組展示快捷指令，或直接在戰情室 5 大分頁調整滑桿與自訂參數觸發即時試算。",
+        code: "對應檔案：app.py（Tab 1 對話區、Tab 2~5 量化試算表單）"
+      },
+      {
+        title: "② 讀取背景資訊與記憶（session_state + BrokerAdapter）",
+        body: "載入近期對話紀錄、自訂標的／外幣參數覆寫表，並向目前啟用的帳本（Mock 模擬器或 Live IBKR TWS Port 7497）同步最新 NLV、ELV、官方 MaintMarginReq 與持倉明細。",
+        code: "對應檔案：app.py init_state() · core/ib_live_adapter.py · core/ib_mock_adapter.py"
+      },
+      {
+        title: "③ 指示約束與推論引擎分流（prompts.py · copilot.py）",
+        body: "套用 CRO_SYSTEM_PROMPT 五大規範。有設定 API 金鑰時呼叫 Gemini Interactions API 或 Claude Tool Use；未填金鑰或斷網時由確定性規則引擎處理，並於對話框上方固定標示「目前回答來源：規則引擎（非 AI）」。",
+        code: "對應檔案：agent/prompts.py · agent/copilot.py LiquidityGuardCopilot.chat()"
+      },
+      {
+        title: "④ 7 個結構化量化工具調度（agent/tools.py）",
+        body: "提供帳戶快照、標的風險查詢、下單前守門員、網格破網模擬、持倉壓力測試、跨幣別外匯分析與建立待審批單共 7 個工具，每次呼叫自動記錄於 audit_logs 供展開查核。",
+        code: "對應檔案：agent/tools.py RAW_TOOL_SPECS & AgentToolExecutor"
+      },
+      {
+        title: "⑤ 條件試算輸出（嚴守非個人化投資建議邊界）",
+        body: "依據工具回傳結果呈現綠燈通過、黃燈警戒、紅燈攔截或灰燈停用（UNAVAILABLE）；所有數量上限與停損價位皆中立表述為「依自訂門檻，上限為 N」或「依 2x ATR 公式換算」。",
+        code: "對應檔案：core/risk_engine.py · app.py render_verdict_box()"
+      },
+      {
+        title: "⑥ 底層四大確定性風控模組（core/*.py）",
+        body: "1) 守門員：檢查 IB 報價類型(1~4)、交易時段與 60 秒時效；2) 網格模擬：逐格跌穿檢查是否先跌破 $0 自動平倉線；3) 壓力測試：官方保證金加法/比例雙公式取大，剔除未完當月，缺 Beta 採下限 0 與樣本內參考上限 σ_i/σ_SPY；4) 外匯管理：缺匯率或未設折減率如實顯示「缺匯率／未設定」。",
+        code: "對應檔案：core/risk_engine.py · grid_simulator.py · stress_tester.py · fx_manager.py · market_data.py"
+      },
+      {
+        title: "⑦ 人工最終簽核與實盤安全鎖（Human-in-the-Loop）",
+        body: "委託單僅進入待人工核准卡：超過 60 秒強制改為「重新審查報價」；買價高於 Ask > 1% 或賣價低於 Bid < -1% 觸發二次確認勾選；連線非 D 開頭真實資金帳戶時，自動鎖定所有送單與換匯按鈕。",
+        code: "對應檔案：core/broker_base.py is_real_trading_blocked() · core/risk_engine.py check_limit_price_collar()"
+      }
+    ];
+
+    function pickNode(idx) {
+      for (let i = 0; i < NODES.length; i++) {
+        const el = document.getElementById("nd-" + i);
+        if (!el) continue;
+        el.setAttribute("stroke", i === idx ? "var(--accent)" : "var(--border)");
+        el.setAttribute("stroke-width", i === idx ? "2.8" : "2");
+      }
+      document.getElementById("insp-title").textContent = NODES[idx].title;
+      document.getElementById("insp-body").textContent = NODES[idx].body;
+      document.getElementById("insp-code").textContent = NODES[idx].code;
+    }
+
+    function filterSection(mode) {
+      document.getElementById("panel-flow").style.display = (mode === "all" || mode === "flow") ? "" : "none";
+      document.getElementById("panel-pillars").style.display = (mode === "all" || mode === "pillars") ? "" : "none";
+      ["all", "flow", "pillars"].forEach(k => {
+        document.getElementById("btn-" + k).classList.toggle("active", k === mode);
+      });
+    }
+
+    function toggleTheme() {
+      document.body.classList.toggle("light");
+    }
+  </script>
+</body>
+</html>
