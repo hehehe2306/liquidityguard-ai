@@ -193,11 +193,34 @@ def init_state() -> None:
         st.session_state.gemini_prev_id = None
 
 
+def _detect_cloud_demo_mode() -> bool:
+    """偵測是否執行於雲端公開展示環境（Streamlit Community Cloud 或 CLOUD_DEMO_MODE=true）。"""
+    flag = os.getenv("CLOUD_DEMO_MODE", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    return os.path.exists("/mount/src") or bool(os.getenv("STREAMLIT_SHARING_MODE"))
+
+
+def _get_secret_or_env(key: str) -> str:
+    """優先讀取環境變數，若無則安全讀取 Streamlit Cloud Secrets（無 secrets.toml 時不報錯）。"""
+    val = os.getenv(key, "")
+    if val:
+        return val
+    try:
+        return str(st.secrets.get(key, ""))
+    except Exception:
+        return ""
+
+
+IS_CLOUD_DEMO = _detect_cloud_demo_mode()
+
 init_state()
 
 
 def get_active_broker():
-    if st.session_state.ib_mode == "live" and st.session_state.live_broker.is_connected:
+    if (not IS_CLOUD_DEMO) and st.session_state.ib_mode == "live" and st.session_state.live_broker.is_connected:
         return st.session_state.live_broker
     return st.session_state.mock_broker
 
@@ -213,13 +236,18 @@ with st.sidebar:
     st.divider()
 
     st.markdown("### 1️⃣ 盈透證券 (IBKR) 帳本模式")
-    mode_choice = st.radio(
-        "選擇帳本來源",
-        options=["mock", "live"],
-        format_func=lambda x: "🧪 內建模擬帳本 (雲端公開展示 / 離線)" if x == "mock" else "🔌 真實串接 IB TWS / Gateway (本機)",
-        index=0 if st.session_state.ib_mode == "mock" else 1,
-    )
-    st.session_state.ib_mode = mode_choice
+    if IS_CLOUD_DEMO:
+        mode_choice = "mock"
+        st.session_state.ib_mode = "mock"
+        st.caption("☁️ **雲端公開體驗版**：採用內建模擬帳本（真實 TWS `127.0.0.1` 串接限本機環境使用）。")
+    else:
+        mode_choice = st.radio(
+            "選擇帳本來源",
+            options=["mock", "live"],
+            format_func=lambda x: "🧪 內建模擬帳本 (雲端公開展示 / 離線)" if x == "mock" else "🔌 真實串接 IB TWS / Gateway (本機)",
+            index=0 if st.session_state.ib_mode == "mock" else 1,
+        )
+        st.session_state.ib_mode = mode_choice
 
     if mode_choice == "mock":
         selected_scen = st.selectbox(
@@ -268,17 +296,22 @@ with st.sidebar:
 
     st.divider()
     st.markdown("### 2️⃣ 風險係數與行情來源")
+    data_mode_opts = ["demo", "custom"] if IS_CLOUD_DEMO else ["demo", "live", "custom"]
+    if market_data.data_mode not in data_mode_opts:
+        market_data.data_mode = "demo"
     data_mode_sel = st.radio(
         "選擇風險參數模式",
-        options=["demo", "live", "custom"],
+        options=data_mode_opts,
         format_func=lambda m: {
             "demo": "📦 內建示範資料 (雲端公開展示適用)",
             "live": "🌐 本機聯網計算 (Yahoo 還原價 + 波動度比)",
             "custom": "✏️ 手動自訂參數 (自由設定標的與外幣)",
         }[m],
-        index=["demo", "live", "custom"].index(market_data.data_mode),
-        help="雲端公開展示請用『內建示範資料』或『手動自訂參數』；『本機聯網計算』限本機 127.0.0.1 執行。",
+        index=data_mode_opts.index(market_data.data_mode),
+        help="雲端公開展示使用『內建示範資料』或『手動自訂參數』；『本機聯網計算』限本機 127.0.0.1 執行。",
     )
+    if IS_CLOUD_DEMO:
+        st.caption("☁️ 雲端版開放示範資料與手動自訂參數（Yahoo 聯網計算限本機執行）。")
     if data_mode_sel != market_data.data_mode:
         market_data.data_mode = data_mode_sel
         st.rerun()
@@ -377,7 +410,7 @@ with st.sidebar:
         selected_model = st.selectbox("Gemini 模型", options=model_opts, index=0)
         api_key_input = st.text_input(
             "GEMINI_API_KEY (未填則使用規則引擎)",
-            value=os.getenv("GEMINI_API_KEY", ""),
+            value=_get_secret_or_env("GEMINI_API_KEY"),
             type="password",
         )
     elif llm_provider == "claude":
@@ -385,7 +418,7 @@ with st.sidebar:
         selected_model = st.selectbox("Claude 模型", options=model_opts, index=0)
         api_key_input = st.text_input(
             "ANTHROPIC_API_KEY (未填則使用規則引擎)",
-            value=os.getenv("ANTHROPIC_API_KEY", ""),
+            value=_get_secret_or_env("ANTHROPIC_API_KEY"),
             type="password",
         )
     else:
