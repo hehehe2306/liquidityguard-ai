@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import urllib.request
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -21,9 +21,10 @@ class MacroSnapshot(BaseModel):
     vix: Optional[float] = Field(None, description="CBOE VIX 恐慌指數（反映隱含年化波動率）")
     us10y_yield_pct: Optional[float] = Field(None, description="美國 10 年期公債殖利率 (%)")
     dxy_index: Optional[float] = Field(None, description="美元指數 (DXY)")
-    fed_funds_rate_pct: Optional[float] = Field(None, description="聯邦基準利率上限參考 (%)")
+    fed_funds_rate_pct: Optional[float] = Field(None, description="聯邦基準利率 EFFR (%)")
+    fed_effective_date: Optional[str] = Field(None, description="EFFR 官方生效日期 (YYYY-MM-DD)")
     ibkr_usd_margin_apr_est: Optional[float] = Field(
-        None, description="估算 IBKR 美元融資利率 (基準利率 + 1.50% Tier-1 參考加碼)"
+        None, description="估算 IBKR 美元融資利率 (EFFR + 1.50% Tier-1 參考加碼)"
     )
     data_sources: Dict[str, str] = Field(default_factory=dict)
     as_of_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
@@ -120,10 +121,10 @@ DEMO_MACRO_BENCHMARKS: Dict[str, float] = {
 
 
 class MacroContextProvider:
-    """提供總經指標快照（支援 demo / live Yahoo / custom 三模式，逐欄位標示來源）。"""
+    """提供總經指標快照（支援 demo / live Yahoo+NYFed+FRED / custom 三模式，逐欄位標示來源）。"""
 
     def __init__(self) -> None:
-        self._live_cache: Optional[tuple[str, Dict[str, Optional[float]]]] = None
+        self._live_cache: Optional[tuple[str, Dict[str, Optional[float]], Dict[str, str], Optional[str]]] = None
         self.custom_overrides: Dict[str, Optional[float]] = {}
 
     def set_custom_macro(
@@ -158,22 +159,82 @@ class MacroContextProvider:
         except Exception:
             return None
 
-    def _get_live_yahoo_macro(self) -> Dict[str, Optional[float]]:
+    @staticmethod
+    def parse_nyfed_effr_json(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
+        """解析紐約聯準會官方 Markets Data API 回傳之 EFFR JSON。"""
+        payload = json.loads(raw_text)
+        rates = payload.get("refRates", [])
+        if not rates:
+            return None, None
+        first = rates[0]
+        rate = first.get("percentRate")
+        eff_date = first.get("effectiveDate")
+        if rate is None:
+            return None, None
+        return round(float(rate), 3), str(eff_date) if eff_date else None
+
+    @staticmethod
+    def parse_fred_effr_csv(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
+        """解析 FRED 公開 CSV（observation_date,EFFR），取最後一筆非空數值。"""
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        for ln in reversed(lines[1:]):
+            parts = ln.split(",")
+            if len(parts) >= 2 and parts[1] not in ("", "."):
+                try:
+                    return round(float(parts[1]), 3), parts[0]
+                except ValueError:
+                    continue
+        return None, None
+
+    def _fetch_official_effr(self) -> Tuple[Optional[float], Optional[str], str]:
+        """優先抓取紐約聯準會官方 EFFR JSON，失敗時退回 FRED 官方公開 CSV（均免費免金鑰）。"""
+        nyfed_url = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
+        try:
+            req = urllib.request.Request(
+                nyfed_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                rate, eff_date = self.parse_nyfed_effr_json(resp.read().decode("utf-8"))
+            if rate is not None:
+                return rate, eff_date, "nyfed"
+        except Exception:
+            pass
+
+        fred_url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=EFFR"
+        try:
+            req = urllib.request.Request(fred_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                rate, eff_date = self.parse_fred_effr_csv(resp.read().decode("utf-8"))
+            if rate is not None:
+                return rate, eff_date, "fred"
+        except Exception:
+            pass
+
+        return None, None, "missing"
+
+    def _get_live_macro(self) -> Tuple[Dict[str, Optional[float]], Dict[str, str], Optional[str]]:
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self._live_cache and self._live_cache[0] == today_utc:
-            return self._live_cache[1]
-        data = {
+            return self._live_cache[1], self._live_cache[2], self._live_cache[3]
+        effr_val, effr_date, effr_src = self._fetch_official_effr()
+        data: Dict[str, Optional[float]] = {
             "vix": self._fetch_yahoo_last_close("%5EVIX"),
             "us10y_yield_pct": self._fetch_yahoo_last_close("%5ETNX"),
             "dxy_index": self._fetch_yahoo_last_close("DX-Y.NYB"),
-            # Yahoo 無直接 EFFR 即時報價，保留為 None（不偷補假數字）
-            "fed_funds_rate_pct": None,
+            "fed_funds_rate_pct": effr_val,
         }
-        self._live_cache = (today_utc, data)
-        return data
+        src_map: Dict[str, str] = {
+            "vix": "yahoo" if data["vix"] is not None else "missing",
+            "us10y_yield_pct": "yahoo" if data["us10y_yield_pct"] is not None else "missing",
+            "dxy_index": "yahoo" if data["dxy_index"] is not None else "missing",
+            "fed_funds_rate_pct": effr_src,
+        }
+        self._live_cache = (today_utc, data, src_map, effr_date)
+        return data, src_map, effr_date
 
     def get_snapshot(self, data_mode: str = "demo") -> MacroSnapshot:
         sources: Dict[str, str] = {}
+        fed_eff_date: Optional[str] = None
         vals: Dict[str, Optional[float]] = {
             "vix": None,
             "us10y_yield_pct": None,
@@ -190,14 +251,14 @@ class MacroContextProvider:
                     vals[k] = DEMO_MACRO_BENCHMARKS[k]
                     sources[k] = "demo"
         elif data_mode == "live":
-            live_d = self._get_live_yahoo_macro()
+            live_d, live_src, fed_eff_date = self._get_live_macro()
             for k in vals:
                 if k in self.custom_overrides and self.custom_overrides[k] is not None:
                     vals[k] = float(self.custom_overrides[k])  # type: ignore[arg-type]
                     sources[k] = "custom"
                 elif live_d.get(k) is not None:
                     vals[k] = live_d[k]
-                    sources[k] = "yahoo"
+                    sources[k] = live_src.get(k, "yahoo")
                 else:
                     vals[k] = None
                     sources[k] = "missing"
@@ -258,6 +319,7 @@ class MacroContextProvider:
             us10y_yield_pct=us10y,
             dxy_index=dxy,
             fed_funds_rate_pct=fed_r,
+            fed_effective_date=fed_eff_date,
             ibkr_usd_margin_apr_est=ibkr_apr,
             data_sources=sources,
             regime_label=regime,

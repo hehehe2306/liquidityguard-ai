@@ -459,3 +459,13 @@ def test_macro_context_and_historical_event_copilot() -> None:
     assert any(t["tool_name"] == "get_macro_market_context" for t in resp.tool_calls_made)
     for bad in ("切勿", "不能只看", "建議買", "建議賣"):
         assert bad not in resp.reply_markdown
+
+    # 解析紐約聯準會官方 JSON 與 FRED 官方 CSV
+    ny_r, ny_d = MacroContextProvider.parse_nyfed_effr_json(
+        '{"refRates":[{"effectiveDate":"2026-12-07","type":"EFFR","percentRate":3.89}]}'
+    )
+    assert ny_r == 3.89 and ny_d == "2026-12-07"
+    fr_r, fr_d = MacroContextProvider.parse_fred_effr_csv(
+        "observation_date,EFFR\n2026-12-05,3.88\n2026-12-06,.\n2026-12-07,3.89\n"
+    )
+    assert fr_r == 3.89 and fr_d == "2026-12-07"

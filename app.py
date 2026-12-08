@@ -1129,10 +1129,16 @@ with tab_stress:
         f"{macro_snap.dxy_index:.1f}" if macro_snap.dxy_index is not None else "缺資料",
         f"來源：{source_label(macro_snap.data_sources.get('dxy_index', 'missing'))}",
     )
+    effr_src_lbl = source_label(macro_snap.data_sources.get("fed_funds_rate_pct", "missing"))
+    apr_sub = (
+        f"EFFR {macro_snap.fed_funds_rate_pct:.2f}% + 1.50% ({effr_src_lbl})"
+        if macro_snap.fed_funds_rate_pct is not None
+        else f"狀態：{macro_snap.regime_label.split(' ')[0]}"
+    )
     mc4.metric(
         "估算 IBKR 美元融資利率",
         f"{macro_snap.ibkr_usd_margin_apr_est:.2f}%" if macro_snap.ibkr_usd_margin_apr_est is not None else "未設定",
-        f"狀態：{macro_snap.regime_label.split(' ')[0]}",
+        apr_sub,
     )
 
     with st.expander("📖 查看總經變數 → 股價／匯率／保證金傳導說明（並可自訂總經基準假設）", expanded=False):

@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 SOURCE_LABELS: Dict[str, str] = {
     "ibkr": "IBKR",
     "yahoo": "Yahoo 計算",
+    "nyfed": "紐約聯準會官方",
+    "fred": "FRED 官方",
     "demo": "示範資料",
     "custom": "自訂",
     "assumption": "假設值",
