@@ -39,6 +39,11 @@ class MacroSnapshot(BaseModel):
     fed_qt_qe_status: str = Field("未判定", description="近 13 週資產負債表變化：縮表 QT / 擴表 QE / 持平")
 
     data_sources: Dict[str, str] = Field(default_factory=dict)
+    deltas: Dict[str, Optional[float]] = Field(
+        default_factory=dict,
+        description="各指標相較前一次發布（前一日／前週／前月）之增減差值（正=增加、負=減少、None=無前值）",
+    )
+    delta_units: Dict[str, str] = Field(default_factory=dict, description="各指標前次對比週期標籤（如 較前日 / 較前月 / 較前週）")
     as_of_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
     regime_label: str = Field("常態基準環境", description="依 VIX、利率與信用利差歸類之市場狀態標籤")
     transmission_notes: List[str] = Field(default_factory=list, description="總經變數對股價、外匯與保證金之傳導機制說明")
@@ -150,6 +155,31 @@ DEMO_MACRO_BENCHMARKS: Dict[str, float] = {
     "fed_balance_sheet_trillion": 6.74,
 }
 
+DEMO_MACRO_DELTAS: Dict[str, float] = {
+    "vix": 0.6,
+    "cpi_yoy_pct": -0.05,
+    "fed_funds_rate_pct": 0.0,
+    "unemployment_rate_pct": 0.1,
+    "us10y_yield_pct": 0.04,
+    "yield_spread_10y2y_pct": 0.02,
+    "hy_credit_spread_pct": 0.08,
+    "dxy_index": 0.3,
+    "fed_balance_sheet_trillion": -0.012,  # -12B USD
+}
+
+MACRO_DELTA_PERIOD_LABELS: Dict[str, str] = {
+    "vix": "較前日",
+    "us10y_yield_pct": "較前日",
+    "dxy_index": "較前日",
+    "fed_funds_rate_pct": "較前日",
+    "ibkr_usd_margin_apr_est": "較前日",
+    "cpi_yoy_pct": "較前月",
+    "unemployment_rate_pct": "較前月",
+    "yield_spread_10y2y_pct": "較前日",
+    "hy_credit_spread_pct": "較前日",
+    "fed_balance_sheet_trillion": "較前週",
+}
+
 
 # 重大總經會議與經濟數據排程參考（FOMC / CPI / NFP / PCE）＋ 示範持倉標的財報排程
 DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
@@ -252,7 +282,9 @@ class MacroContextProvider:
     """提供五大總經支柱快照與未來財報／會議事件日曆（支援 demo / live NYFed+FRED+Yahoo / custom）。"""
 
     def __init__(self) -> None:
-        self._live_cache: Optional[tuple[str, Dict[str, Optional[float]], Dict[str, str], Optional[str], str]] = None
+        self._live_cache: Optional[
+            tuple[str, Dict[str, Optional[float]], Dict[str, Optional[float]], Dict[str, str], Optional[str], str]
+        ] = None
         self.custom_overrides: Dict[str, Optional[float]] = {}
         self.custom_calendar_events: List[CalendarEvent] = []
 
@@ -333,35 +365,43 @@ class MacroContextProvider:
     # 官方公開端點解析器（純標準庫，可獨立做單元測試）
     # ------------------------------------------------------------------
     @staticmethod
-    def parse_nyfed_effr_json(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
-        """解析紐約聯準會官方 Markets Data API 回傳之 EFFR JSON。"""
+    def parse_nyfed_effr_json(raw_text: str) -> Tuple[Optional[float], Optional[str], Optional[float]]:
+        """解析紐約聯準會官方 Markets Data API 回傳之 EFFR JSON（支援 last/1 或 last/2 以計算前次差值）。"""
         payload = json.loads(raw_text)
         rates = payload.get("refRates", [])
         if not rates:
-            return None, None
+            return None, None, None
         first = rates[0]
         rate = first.get("percentRate")
         eff_date = first.get("effectiveDate")
         if rate is None:
-            return None, None
-        return round(float(rate), 3), str(eff_date) if eff_date else None
+            return None, None, None
+        cur_val = round(float(rate), 3)
+        delta: Optional[float] = None
+        if len(rates) >= 2 and rates[1].get("percentRate") is not None:
+            delta = round(cur_val - float(rates[1]["percentRate"]), 3)
+        return cur_val, (str(eff_date) if eff_date else None), delta
 
     @staticmethod
-    def parse_fred_effr_csv(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
-        """解析 FRED 公開 CSV（observation_date,VALUE），取最後一筆非空數值。"""
-        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-        for ln in reversed(lines[1:]):
-            parts = ln.split(",")
+    def parse_fred_effr_csv(raw_text: str) -> Tuple[Optional[float], Optional[str], Optional[float]]:
+        """解析 FRED 公開 CSV（observation_date,VALUE），回傳（最新值, 日期, 較前次差值）。"""
+        valid: List[Tuple[str, float]] = []
+        for ln in raw_text.splitlines()[1:]:
+            parts = ln.strip().split(",")
             if len(parts) >= 2 and parts[1] not in ("", "."):
                 try:
-                    return round(float(parts[1]), 3), parts[0]
+                    valid.append((parts[0], float(parts[1])))
                 except ValueError:
                     continue
-        return None, None
+        if not valid:
+            return None, None, None
+        cur_d, cur_v = valid[-1]
+        delta = round(cur_v - valid[-2][1], 4) if len(valid) >= 2 else None
+        return round(cur_v, 3), cur_d, delta
 
     @staticmethod
-    def parse_fred_yoy_csv(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
-        """解析月頻指數 FRED CSV（如 CPIAUCSL），計算最新值對 12 個月前之年增率 YoY (%)。"""
+    def parse_fred_yoy_csv(raw_text: str) -> Tuple[Optional[float], Optional[str], Optional[float]]:
+        """解析月頻指數 FRED CSV（如 CPIAUCSL），計算最新 YoY (%) 與較前月 YoY 差值 (百分點)。"""
         valid: List[Tuple[str, float]] = []
         for ln in raw_text.splitlines()[1:]:
             parts = ln.strip().split(",")
@@ -371,17 +411,21 @@ class MacroContextProvider:
                 except ValueError:
                     continue
         if len(valid) < 13:
-            return None, None
+            return None, None, None
         latest_d, latest_v = valid[-1]
         _, prev_yr_v = valid[-13]
         if prev_yr_v <= 0:
-            return None, None
-        yoy = (latest_v / prev_yr_v - 1.0) * 100.0
-        return round(yoy, 2), latest_d
+            return None, None, None
+        yoy = round((latest_v / prev_yr_v - 1.0) * 100.0, 2)
+        yoy_delta: Optional[float] = None
+        if len(valid) >= 14 and valid[-14][1] > 0:
+            prev_yoy = (valid[-2][1] / valid[-14][1] - 1.0) * 100.0
+            yoy_delta = round(yoy - prev_yoy, 2)
+        return yoy, latest_d, yoy_delta
 
     @staticmethod
-    def parse_fred_walcl_csv(raw_text: str) -> Tuple[Optional[float], str]:
-        """解析週頻聯準會資產負債表 WALCL（百萬美元），回傳（兆美元, 近 13 週 QT/QE 狀態）。"""
+    def parse_fred_walcl_csv(raw_text: str) -> Tuple[Optional[float], str, Optional[float]]:
+        """解析週頻聯準會資產負債表 WALCL（百萬美元），回傳（兆美元, 近 13 週 QT/QE 狀態, 較前週變化兆美元）。"""
         valid: List[float] = []
         for ln in raw_text.splitlines()[1:]:
             parts = ln.strip().split(",")
@@ -391,10 +435,11 @@ class MacroContextProvider:
                 except ValueError:
                     continue
         if not valid:
-            return None, "缺資料"
+            return None, "缺資料", None
         latest_tril = round(valid[-1] / 1_000_000.0, 2)
+        wow_tril = round((valid[-1] - valid[-2]) / 1_000_000.0, 4) if len(valid) >= 2 else None
         if len(valid) >= 14:
-            delta_bn = (valid[-1] - valid[-14]) / 1_000.0  # 十億美元
+            delta_bn = (valid[-1] - valid[-14]) / 1_000.0
             if delta_bn <= -25.0:
                 status = f"縮表 QT (近季 {delta_bn:+.0f}B)"
             elif delta_bn >= 25.0:
@@ -403,7 +448,7 @@ class MacroContextProvider:
                 status = f"大致持平 (近季 {delta_bn:+.0f}B)"
         else:
             status = "規模參考"
-        return latest_tril, status
+        return latest_tril, status, wow_tril
 
     def _fetch_text(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 6) -> Optional[str]:
         req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
@@ -413,87 +458,93 @@ class MacroContextProvider:
         except Exception:
             return None
 
-    def _fetch_yahoo_last_close(self, yahoo_symbol: str) -> Optional[float]:
+    def _fetch_yahoo_last_close_with_delta(self, yahoo_symbol: str) -> Tuple[Optional[float], Optional[float]]:
         raw = self._fetch_text(
             f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1d&range=5d"
         )
         if not raw:
-            return None
+            return None, None
         try:
             payload = json.loads(raw)
             res = payload.get("chart", {}).get("result", [])
             if not res:
-                return None
+                return None, None
             closes = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
             valid = [float(c) for c in closes if c is not None and c > 0]
-            return round(valid[-1], 3) if valid else None
+            if not valid:
+                return None, None
+            cur = round(valid[-1], 3)
+            delta = round(valid[-1] - valid[-2], 3) if len(valid) >= 2 else None
+            return cur, delta
         except Exception:
-            return None
+            return None, None
 
-    def _fetch_official_effr(self) -> Tuple[Optional[float], Optional[str], str]:
+    def _fetch_official_effr(self) -> Tuple[Optional[float], Optional[str], str, Optional[float]]:
         raw_ny = self._fetch_text(
-            "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json",
+            "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/2.json",
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
         )
         if raw_ny:
             try:
-                rate, eff_date = self.parse_nyfed_effr_json(raw_ny)
+                rate, eff_date, delta = self.parse_nyfed_effr_json(raw_ny)
                 if rate is not None:
-                    return rate, eff_date, "nyfed"
+                    return rate, eff_date, "nyfed", delta
             except Exception:
                 pass
         raw_fred = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=EFFR&cosd=2026-01-01")
         if raw_fred:
-            rate, eff_date = self.parse_fred_effr_csv(raw_fred)
+            rate, eff_date, delta = self.parse_fred_effr_csv(raw_fred)
             if rate is not None:
-                return rate, eff_date, "fred"
-        return None, None, "missing"
+                return rate, eff_date, "fred", delta
+        return None, None, "missing", None
 
-    def _fetch_fred_latest(self, series_id: str, cosd: str = "2025-06-01") -> Optional[float]:
+    def _fetch_fred_latest_with_delta(self, series_id: str, cosd: str = "2025-06-01") -> Tuple[Optional[float], Optional[float]]:
         raw = self._fetch_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={cosd}")
         if not raw:
-            return None
-        val, _ = self.parse_fred_effr_csv(raw)
-        return val
+            return None, None
+        val, _, delta = self.parse_fred_effr_csv(raw)
+        return val, delta
 
-    def _fetch_fred_cpi_yoy(self) -> Optional[float]:
+    def _fetch_fred_cpi_yoy(self) -> Tuple[Optional[float], Optional[float]]:
         raw = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL&cosd=2024-01-01")
         if not raw:
-            return None
-        yoy, _ = self.parse_fred_yoy_csv(raw)
-        return yoy
+            return None, None
+        yoy, _, delta = self.parse_fred_yoy_csv(raw)
+        return yoy, delta
 
-    def _fetch_fred_walcl(self) -> Tuple[Optional[float], str]:
+    def _fetch_fred_walcl(self) -> Tuple[Optional[float], str, Optional[float]]:
         raw = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=WALCL&cosd=2025-06-01")
         if not raw:
-            return None, "缺資料"
+            return None, "缺資料", None
         return self.parse_fred_walcl_csv(raw)
 
-    def _get_live_macro(self) -> Tuple[Dict[str, Optional[float]], Dict[str, str], Optional[str], str]:
+    def _get_live_macro(
+        self,
+    ) -> Tuple[Dict[str, Optional[float]], Dict[str, Optional[float]], Dict[str, str], Optional[str], str]:
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self._live_cache and self._live_cache[0] == today_utc:
-            return self._live_cache[1], self._live_cache[2], self._live_cache[3], self._live_cache[4]
+            return self._live_cache[1], self._live_cache[2], self._live_cache[3], self._live_cache[4], self._live_cache[5]
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=9) as pool:
             f_effr = pool.submit(self._fetch_official_effr)
-            f_vix = pool.submit(self._fetch_yahoo_last_close, "%5EVIX")
-            f_10y = pool.submit(self._fetch_yahoo_last_close, "%5ETNX")
-            f_dxy = pool.submit(self._fetch_yahoo_last_close, "DX-Y.NYB")
+            f_vix = pool.submit(self._fetch_yahoo_last_close_with_delta, "%5EVIX")
+            f_10y = pool.submit(self._fetch_yahoo_last_close_with_delta, "%5ETNX")
+            f_dxy = pool.submit(self._fetch_yahoo_last_close_with_delta, "DX-Y.NYB")
             f_cpi = pool.submit(self._fetch_fred_cpi_yoy)
-            f_unrate = pool.submit(self._fetch_fred_latest, "UNRATE", "2025-01-01")
-            f_t10y2y = pool.submit(self._fetch_fred_latest, "T10Y2Y", "2026-01-01")
-            f_hy = pool.submit(self._fetch_fred_latest, "BAMLH0A0HYM2", "2026-01-01")
+            f_unrate = pool.submit(self._fetch_fred_latest_with_delta, "UNRATE", "2025-01-01")
+            f_t10y2y = pool.submit(self._fetch_fred_latest_with_delta, "T10Y2Y", "2026-01-01")
+            f_hy = pool.submit(self._fetch_fred_latest_with_delta, "BAMLH0A0HYM2", "2026-01-01")
             f_walcl = pool.submit(self._fetch_fred_walcl)
 
-            effr_val, effr_date, effr_src = f_effr.result()
-            vix_val = f_vix.result()
-            us10y_val = f_10y.result()
-            dxy_val = f_dxy.result()
-            cpi_val = f_cpi.result()
-            unrate_val = f_unrate.result()
-            t10y2y_val = f_t10y2y.result()
-            hy_val = f_hy.result()
-            walcl_tril, walcl_status = f_walcl.result()
+            effr_val, effr_date, effr_src, effr_d = f_effr.result()
+            vix_val, vix_d = f_vix.result()
+            us10y_val, us10y_d = f_10y.result()
+            dxy_val, dxy_d = f_dxy.result()
+            cpi_val, cpi_d = f_cpi.result()
+            unrate_val, unrate_d = f_unrate.result()
+            t10y2y_val, t10y2y_d = f_t10y2y.result()
+            hy_val, hy_d = f_hy.result()
+            walcl_tril, walcl_status, walcl_d = f_walcl.result()
 
         data: Dict[str, Optional[float]] = {
             "vix": vix_val,
@@ -506,6 +557,17 @@ class MacroContextProvider:
             "dxy_index": dxy_val,
             "fed_balance_sheet_trillion": walcl_tril,
         }
+        deltas: Dict[str, Optional[float]] = {
+            "vix": vix_d,
+            "cpi_yoy_pct": cpi_d,
+            "fed_funds_rate_pct": effr_d,
+            "unemployment_rate_pct": unrate_d,
+            "us10y_yield_pct": us10y_d,
+            "yield_spread_10y2y_pct": t10y2y_d,
+            "hy_credit_spread_pct": hy_d,
+            "dxy_index": dxy_d,
+            "fed_balance_sheet_trillion": walcl_d,
+        }
         src_map: Dict[str, str] = {
             "vix": "yahoo" if vix_val is not None else "missing",
             "cpi_yoy_pct": "fred" if cpi_val is not None else "missing",
@@ -517,8 +579,8 @@ class MacroContextProvider:
             "dxy_index": "yahoo" if dxy_val is not None else "missing",
             "fed_balance_sheet_trillion": "fred" if walcl_tril is not None else "missing",
         }
-        self._live_cache = (today_utc, data, src_map, effr_date, walcl_status)
-        return data, src_map, effr_date, walcl_status
+        self._live_cache = (today_utc, data, deltas, src_map, effr_date, walcl_status)
+        return data, deltas, src_map, effr_date, walcl_status
 
     def get_snapshot(self, data_mode: str = "demo") -> MacroSnapshot:
         sources: Dict[str, str] = {}
@@ -526,36 +588,44 @@ class MacroContextProvider:
         walcl_status = "示範基準"
         keys = list(DEMO_MACRO_BENCHMARKS.keys())
         vals: Dict[str, Optional[float]] = {k: None for k in keys}
+        deltas: Dict[str, Optional[float]] = {k: None for k in keys}
 
         if data_mode == "custom":
             for k in keys:
                 if k in self.custom_overrides and self.custom_overrides[k] is not None:
                     vals[k] = float(self.custom_overrides[k])  # type: ignore[arg-type]
                     sources[k] = "custom"
+                    deltas[k] = None
                 else:
                     vals[k] = DEMO_MACRO_BENCHMARKS[k]
                     sources[k] = "demo"
+                    deltas[k] = DEMO_MACRO_DELTAS.get(k)
             walcl_status = "自訂基準" if "fed_balance_sheet_trillion" in self.custom_overrides else "示範基準"
         elif data_mode == "live":
-            live_d, live_src, fed_eff_date, walcl_status = self._get_live_macro()
+            live_d, live_deltas, live_src, fed_eff_date, walcl_status = self._get_live_macro()
             for k in keys:
                 if k in self.custom_overrides and self.custom_overrides[k] is not None:
                     vals[k] = float(self.custom_overrides[k])  # type: ignore[arg-type]
                     sources[k] = "custom"
+                    deltas[k] = None
                 elif live_d.get(k) is not None:
                     vals[k] = live_d[k]
                     sources[k] = live_src.get(k, "fred")
+                    deltas[k] = live_deltas.get(k)
                 else:
                     vals[k] = None
                     sources[k] = "missing"
+                    deltas[k] = None
         else:
             for k in keys:
                 vals[k] = DEMO_MACRO_BENCHMARKS[k]
                 sources[k] = "demo"
+                deltas[k] = DEMO_MACRO_DELTAS.get(k)
 
         fed_r = vals["fed_funds_rate_pct"]
         ibkr_apr = round(fed_r + 1.50, 2) if fed_r is not None else None
         sources["ibkr_usd_margin_apr_est"] = "assumption" if ibkr_apr is not None else "missing"
+        deltas["ibkr_usd_margin_apr_est"] = deltas.get("fed_funds_rate_pct")
 
         vix = vals["vix"]
         us10y = vals["us10y_yield_pct"]
@@ -621,6 +691,8 @@ class MacroContextProvider:
             fed_balance_sheet_trillion=walcl,
             fed_qt_qe_status=walcl_status,
             data_sources=sources,
+            deltas=deltas,
+            delta_units=dict(MACRO_DELTA_PERIOD_LABELS),
             regime_label=regime,
             transmission_notes=notes,
         )

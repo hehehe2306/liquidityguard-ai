@@ -1113,59 +1113,106 @@ with tab_stress:
     macro_snap = macro_provider.get_snapshot(market_data.data_mode)
 
     st.markdown("#### 🌐 五大總經支柱即時看板（通膨利率 · 就業成長 · 債市信用 · 美元匯率 · 聯準會流動性）")
-    mc1, mc2, mc3, mc4 = st.columns(4)
-    mc1.metric(
-        "CBOE VIX 恐慌指數",
-        f"{macro_snap.vix:.1f}" if macro_snap.vix is not None else "缺資料",
-        f"來源：{source_label(macro_snap.data_sources.get('vix', 'missing'))}",
-    )
-    mc2.metric(
-        "美國 10 年公債殖利率",
-        f"{macro_snap.us10y_yield_pct:.2f}%" if macro_snap.us10y_yield_pct is not None else "缺資料",
-        f"來源：{source_label(macro_snap.data_sources.get('us10y_yield_pct', 'missing'))}",
-    )
-    mc3.metric(
-        "美元指數 (DXY)",
-        f"{macro_snap.dxy_index:.1f}" if macro_snap.dxy_index is not None else "缺資料",
-        f"來源：{source_label(macro_snap.data_sources.get('dxy_index', 'missing'))}",
-    )
-    effr_src_lbl = source_label(macro_snap.data_sources.get("fed_funds_rate_pct", "missing"))
-    apr_sub = (
-        f"EFFR {macro_snap.fed_funds_rate_pct:.2f}% + 1.50% ({effr_src_lbl})"
-        if macro_snap.fed_funds_rate_pct is not None
-        else f"狀態：{macro_snap.regime_label.split(' ')[0]}"
-    )
-    mc4.metric(
-        "估算 IBKR 美元融資利率",
-        f"{macro_snap.ibkr_usd_margin_apr_est:.2f}%" if macro_snap.ibkr_usd_margin_apr_est is not None else "未設定",
-        apr_sub,
-    )
 
-    mc5, mc6, mc7, mc8 = st.columns(4)
-    mc5.metric(
-        "① 美國 CPI 通膨年增率",
-        f"{macro_snap.cpi_yoy_pct:.2f}%" if macro_snap.cpi_yoy_pct is not None else "缺資料",
-        f"來源：{source_label(macro_snap.data_sources.get('cpi_yoy_pct', 'missing'))}",
+    def _fmt_macro_delta(key: str, suffix: str = "", scale: float = 1.0, decimals: int = 2) -> tuple[str, str]:
+        d_val = macro_snap.deltas.get(key)
+        period = macro_snap.delta_units.get(key, "較前次")
+        if d_val is None:
+            return f"{period} 無前值", "sub-neutral"
+        v = d_val * scale
+        if abs(v) < 10 ** (-(decimals + 1)):
+            return f"━ {period} 持平 (0{suffix})", "sub-neutral"
+        if v > 0:
+            return f"▲ {period} 增加 +{v:.{decimals}f}{suffix}", "sub-bad" if key in ("vix", "cpi_yoy_pct", "unemployment_rate_pct", "hy_credit_spread_pct", "us10y_yield_pct", "ibkr_usd_margin_apr_est") else "sub-good"
+        return f"▼ {period} 減少 {v:.{decimals}f}{suffix}", "sub-good" if key in ("vix", "cpi_yoy_pct", "unemployment_rate_pct", "hy_credit_spread_pct", "us10y_yield_pct", "ibkr_usd_margin_apr_est") else "sub-bad"
+
+    effr_src_lbl = source_label(macro_snap.data_sources.get("fed_funds_rate_pct", "missing"))
+    vix_d_txt, vix_d_cls = _fmt_macro_delta("vix", "", 1.0, 2)
+    y10_d_txt, y10_d_cls = _fmt_macro_delta("us10y_yield_pct", "%", 1.0, 2)
+    dxy_d_txt, dxy_d_cls = _fmt_macro_delta("dxy_index", "", 1.0, 2)
+    apr_d_txt, apr_d_cls = _fmt_macro_delta("ibkr_usd_margin_apr_est", "%", 1.0, 2)
+    cpi_d_txt, cpi_d_cls = _fmt_macro_delta("cpi_yoy_pct", "%", 1.0, 2)
+    un_d_txt, un_d_cls = _fmt_macro_delta("unemployment_rate_pct", "%", 1.0, 1)
+    sp_d_txt, sp_d_cls = _fmt_macro_delta("yield_spread_10y2y_pct", "%", 1.0, 2)
+    hy_d_txt, _ = _fmt_macro_delta("hy_credit_spread_pct", "%", 1.0, 2)
+    wal_d_txt, wal_d_cls = _fmt_macro_delta("fed_balance_sheet_trillion", "B", 1000.0, 1)
+
+    macro_cards = [
+        (
+            "CBOE VIX 恐慌指數",
+            f"{macro_snap.vix:.1f}" if macro_snap.vix is not None else "缺資料",
+            vix_d_txt,
+            vix_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('vix', 'missing'))}",
+        ),
+        (
+            "美國 10 年公債殖利率",
+            f"{macro_snap.us10y_yield_pct:.2f}%" if macro_snap.us10y_yield_pct is not None else "缺資料",
+            y10_d_txt,
+            y10_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('us10y_yield_pct', 'missing'))}",
+        ),
+        (
+            "④ 美元指數 (DXY)",
+            f"{macro_snap.dxy_index:.1f}" if macro_snap.dxy_index is not None else "缺資料",
+            dxy_d_txt,
+            dxy_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('dxy_index', 'missing'))}",
+        ),
+        (
+            "估算 IBKR 美元融資利率",
+            f"{macro_snap.ibkr_usd_margin_apr_est:.2f}%" if macro_snap.ibkr_usd_margin_apr_est is not None else "未設定",
+            apr_d_txt,
+            apr_d_cls,
+            f"EFFR {macro_snap.fed_funds_rate_pct:.2f}%+1.5% · {effr_src_lbl}" if macro_snap.fed_funds_rate_pct is not None else "需填基準利率",
+        ),
+        (
+            "① 美國 CPI 通膨年增率",
+            f"{macro_snap.cpi_yoy_pct:.2f}%" if macro_snap.cpi_yoy_pct is not None else "缺資料",
+            cpi_d_txt,
+            cpi_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('cpi_yoy_pct', 'missing'))}",
+        ),
+        (
+            "② 美國失業率 (UNRATE)",
+            f"{macro_snap.unemployment_rate_pct:.1f}%" if macro_snap.unemployment_rate_pct is not None else "缺資料",
+            un_d_txt,
+            un_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('unemployment_rate_pct', 'missing'))}",
+        ),
+        (
+            "③ 10Y-2Y 利差 / HY 信用利差",
+            (
+                f"{macro_snap.yield_spread_10y2y_pct:+.2f}% / {macro_snap.hy_credit_spread_pct:.2f}%"
+                if (macro_snap.yield_spread_10y2y_pct is not None and macro_snap.hy_credit_spread_pct is not None)
+                else (f"{macro_snap.yield_spread_10y2y_pct:+.2f}%" if macro_snap.yield_spread_10y2y_pct is not None else "缺資料")
+            ),
+            f"10Y-2Y {sp_d_txt.split(' ', 1)[-1]} · HY {hy_d_txt.split(' ', 1)[-1]}",
+            sp_d_cls,
+            f"來源：{source_label(macro_snap.data_sources.get('yield_spread_10y2y_pct', 'missing'))}",
+        ),
+        (
+            "⑤ Fed 資產負債表 (WALCL)",
+            f"${macro_snap.fed_balance_sheet_trillion:.2f}T" if macro_snap.fed_balance_sheet_trillion is not None else "缺資料",
+            wal_d_txt,
+            wal_d_cls,
+            f"{macro_snap.fed_qt_qe_status} · {source_label(macro_snap.data_sources.get('fed_balance_sheet_trillion', 'missing'))}",
+        ),
+    ]
+    cards_html = "".join(
+        f"""
+        <div class="kpi-card" style="padding:12px 14px;">
+            <div class="kpi-label" style="font-size:0.78rem; white-space:normal;">{html.escape(title)}</div>
+            <div class="kpi-val" style="font-size:1.35rem; margin:4px 0 3px;">{html.escape(val)}</div>
+            <div class="kpi-sub {d_cls}" style="font-size:0.76rem;">{html.escape(d_txt)}</div>
+            <div style="font-size:0.71rem; color:#94a3b8; margin-top:3px;">{html.escape(src_txt)}</div>
+        </div>
+        """
+        for title, val, d_txt, d_cls, src_txt in macro_cards
     )
-    mc6.metric(
-        "② 美國失業率 (UNRATE)",
-        f"{macro_snap.unemployment_rate_pct:.1f}%" if macro_snap.unemployment_rate_pct is not None else "缺資料",
-        f"來源：{source_label(macro_snap.data_sources.get('unemployment_rate_pct', 'missing'))}",
-    )
-    spread_val = (
-        f"{macro_snap.yield_spread_10y2y_pct:+.2f}% / {macro_snap.hy_credit_spread_pct:.2f}%"
-        if (macro_snap.yield_spread_10y2y_pct is not None and macro_snap.hy_credit_spread_pct is not None)
-        else (f"{macro_snap.yield_spread_10y2y_pct:+.2f}%" if macro_snap.yield_spread_10y2y_pct is not None else "缺資料")
-    )
-    mc7.metric(
-        "③ 10Y-2Y 利差 / HY 信用利差",
-        spread_val,
-        f"來源：{source_label(macro_snap.data_sources.get('yield_spread_10y2y_pct', 'missing'))}",
-    )
-    mc8.metric(
-        "⑤ Fed 資產負債表 (WALCL)",
-        f"${macro_snap.fed_balance_sheet_trillion:.2f}T" if macro_snap.fed_balance_sheet_trillion is not None else "缺資料",
-        f"{macro_snap.fed_qt_qe_status} ({source_label(macro_snap.data_sources.get('fed_balance_sheet_trillion', 'missing'))})",
+    st.markdown(
+        f"<div style='display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px; margin-bottom:12px;'>{cards_html}</div>",
+        unsafe_allow_html=True,
     )
 
     with st.expander("📖 查看五大總經支柱傳導說明（並可自訂總經基準假設）", expanded=False):

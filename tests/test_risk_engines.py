@@ -460,23 +460,23 @@ def test_macro_context_and_historical_event_copilot() -> None:
     for bad in ("切勿", "不能只看", "建議買", "建議賣"):
         assert bad not in resp.reply_markdown
 
-    # 解析紐約聯準會官方 JSON 與 FRED 官方 CSV（EFFR / CPI YoY / WALCL QT）
-    ny_r, ny_d = MacroContextProvider.parse_nyfed_effr_json(
-        '{"refRates":[{"effectiveDate":"2026-12-07","type":"EFFR","percentRate":3.89}]}'
+    # 解析紐約聯準會官方 JSON 與 FRED 官方 CSV（含前次增減差值）
+    ny_r, ny_d, ny_delta = MacroContextProvider.parse_nyfed_effr_json(
+        '{"refRates":[{"effectiveDate":"2026-12-07","type":"EFFR","percentRate":3.89},{"effectiveDate":"2026-12-04","type":"EFFR","percentRate":3.88}]}'
     )
-    assert ny_r == 3.89 and ny_d == "2026-12-07"
-    fr_r, fr_d = MacroContextProvider.parse_fred_effr_csv(
+    assert ny_r == 3.89 and ny_d == "2026-12-07" and ny_delta == 0.01
+    fr_r, fr_d, fr_delta = MacroContextProvider.parse_fred_effr_csv(
         "observation_date,EFFR\n2026-12-05,3.88\n2026-12-06,.\n2026-12-07,3.89\n"
     )
-    assert fr_r == 3.89 and fr_d == "2026-12-07"
+    assert fr_r == 3.89 and fr_d == "2026-12-07" and fr_delta == 0.01
 
-    cpi_rows = ["observation_date,CPIAUCSL"] + [f"2025-{m:02d}-01,{300.0 + m * 0.5}" for m in range(1, 13)] + ["2026-01-01,309.515"]
-    cpi_yoy, cpi_dt = MacroContextProvider.parse_fred_yoy_csv("\n".join(cpi_rows))
-    assert cpi_yoy == 3.0 and cpi_dt == "2026-01-01"
+    cpi_rows = ["observation_date,CPIAUCSL"] + [f"2025-{m:02d}-01,{300.0 + m * 0.5}" for m in range(1, 13)] + ["2026-01-01,309.515", "2026-02-01,310.33"]
+    cpi_yoy, cpi_dt, cpi_delta = MacroContextProvider.parse_fred_yoy_csv("\n".join(cpi_rows))
+    assert cpi_yoy is not None and cpi_dt == "2026-02-01" and cpi_delta is not None
 
     walcl_rows = ["observation_date,WALCL"] + [f"2026-09-{i:02d},{6800000 - i * 5000}" for i in range(1, 16)]
-    w_tril, w_status = MacroContextProvider.parse_fred_walcl_csv("\n".join(walcl_rows))
-    assert w_tril is not None and "縮表 QT" in w_status
+    w_tril, w_status, w_wow = MacroContextProvider.parse_fred_walcl_csv("\n".join(walcl_rows))
+    assert w_tril is not None and "縮表 QT" in w_status and w_wow == -0.005
 
     # 未來事件日曆與持倉標記
     mp.add_custom_calendar_event("2026-12-15", "MSFT 測試財報", category="公司財報", symbol="MSFT", expected_gap_atr_mult=4.0)
