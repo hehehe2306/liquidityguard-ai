@@ -13,6 +13,7 @@ from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
 from core.ib_live_adapter import parse_ib_liquid_hours
 from core.ib_mock_adapter import MockIBAdapter, compute_account_summary_from_holdings
+from core.macro_context import HISTORICAL_MACRO_EVENTS, MacroContextProvider
 from core.market_data import (
     MarketDataProvider,
     compute_ols_beta,
@@ -429,3 +430,32 @@ def test_option_c_completed_months_signed_beta_and_zero_lower_bound() -> None:
     )
     assert miss_p.beta_for(conservative=False) == 0.0
     assert miss_p.beta_for(conservative=True) == 2.4
+
+
+# ======================================================================
+# 總經與歷史經濟事件傳導測試（VIX / US10Y / DXY / 2022 升息 / 2024 日圓套利）
+# ======================================================================
+def test_macro_context_and_historical_event_copilot() -> None:
+    mp = MacroContextProvider()
+    demo_snap = mp.get_snapshot("demo")
+    assert demo_snap.vix is not None and demo_snap.us10y_yield_pct is not None
+    assert demo_snap.data_sources["vix"] == "demo"
+    assert demo_snap.ibkr_usd_margin_apr_est == round((demo_snap.fed_funds_rate_pct or 0.0) + 1.5, 2)
+    assert len(demo_snap.transmission_notes) >= 3
+    assert "2022_fed_hike" in HISTORICAL_MACRO_EVENTS
+    assert "2024_yen_carry" in HISTORICAL_MACRO_EVENTS
+
+    mp.set_custom_macro(vix=35.0, us10y_yield_pct=4.8, dxy_index=109.0, fed_funds_rate_pct=5.25)
+    custom_snap = mp.get_snapshot("custom")
+    assert custom_snap.data_sources["vix"] == "custom"
+    assert "高波動" in custom_snap.regime_label
+
+    md = MarketDataProvider(data_mode="demo")
+    broker = MockIBAdapter(md, "scenario_b_high_leverage")
+    copilot = LiquidityGuardCopilot(provider="offline")
+    resp = copilot.chat("請分析 2022 升息與 VIX 飆升對目前帳戶的傳導影響", broker, md, macro_provider=mp)
+    assert "總經與股市價格傳導分析" in resp.reply_markdown
+    assert "2022" in resp.reply_markdown
+    assert any(t["tool_name"] == "get_macro_market_context" for t in resp.tool_calls_made)
+    for bad in ("切勿", "不能只看", "建議買", "建議賣"):
+        assert bad not in resp.reply_markdown

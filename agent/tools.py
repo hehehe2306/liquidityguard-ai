@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from core.broker_base import BrokerAdapter
 from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
+from core.macro_context import HISTORICAL_MACRO_EVENTS, MacroContextProvider
 from core.market_data import MarketDataProvider
 from core.models import OrderProposal, OrderSide, OrderType
 from core.risk_engine import PreTradeRiskGatekeeper, evaluate_quote_gate
@@ -88,7 +89,21 @@ RAW_TOOL_SPECS: List[Dict[str, Any]] = [
                     "type": "number",
                     "description": "選填：非美抵押貨幣貶值百分比，例如 5.0 代表貶值 5%",
                 },
+                "macro_event_key": {
+                    "type": "string",
+                    "enum": ["2022_fed_hike", "2024_yen_carry", "cpi_earnings_gap", "2020_liquidity_crunch"],
+                    "description": "選填：套用真實歷史經濟壓力劇本（自動帶入對應 SPY 跌幅、保證金倍數與匯率貶幅）",
+                },
             },
+            "required": [],
+        },
+    },
+    {
+        "name": "get_macro_market_context",
+        "description": "【總經與股市價格傳導脈絡】讀取目前總經基準指標（VIX 恐慌指數、美國 10 年公債殖利率 US10Y、美元指數 DXY、基準利率與估算 IBKR 美元融資利率），並列出真實歷史經濟事件劇本與經濟面→股價／匯率／保證金之傳導機制。",
+        "parameters": {
+            "type": "object",
+            "properties": {},
             "required": [],
         },
     },
@@ -148,9 +163,15 @@ def get_claude_tools() -> List[Dict[str, Any]]:
 class AgentToolExecutor:
     """Deterministic Python tool dispatcher with full audit logging and staged order tracking."""
 
-    def __init__(self, broker: BrokerAdapter, market_data: MarketDataProvider) -> None:
+    def __init__(
+        self,
+        broker: BrokerAdapter,
+        market_data: MarketDataProvider,
+        macro_provider: Optional[MacroContextProvider] = None,
+    ) -> None:
         self.broker = broker
         self.market_data = market_data
+        self.macro_provider = macro_provider or MacroContextProvider()
         self.gatekeeper = PreTradeRiskGatekeeper()
         self.grid_sim = GridMarginSimulator()
         self.stress_tester = PortfolioStressTester()
@@ -248,14 +269,41 @@ class AgentToolExecutor:
             )
             return res.model_dump()
 
+        if name == "get_macro_market_context":
+            snap = self.macro_provider.get_snapshot(self.market_data.data_mode)
+            return {
+                "macro_snapshot": snap.model_dump(),
+                "historical_events": [ev.model_dump() for ev in HISTORICAL_MACRO_EVENTS.values()],
+            }
+
         if name == "run_portfolio_stress_test":
+            ev_key = args.get("macro_event_key")
+            ev = HISTORICAL_MACRO_EVENTS.get(str(ev_key)) if ev_key else None
+            spy_s = (
+                float(args["custom_spy_shock_pct"])
+                if args.get("custom_spy_shock_pct") is not None
+                else (ev.spy_shock_pct if ev else None)
+            )
+            mh_m = (
+                float(args["custom_margin_hike_mult"])
+                if args.get("custom_margin_hike_mult") is not None
+                else (ev.margin_hike_mult if ev else None)
+            )
+            fx_s = (
+                float(args["custom_fx_shock_pct"])
+                if args.get("custom_fx_shock_pct") is not None
+                else (ev.fx_shock_pct if ev else None)
+            )
             res = self.stress_tester.run_stress_test(
                 broker=self.broker,
-                custom_spy_shock_pct=float(args["custom_spy_shock_pct"]) if args.get("custom_spy_shock_pct") is not None else None,
-                custom_margin_hike_mult=float(args["custom_margin_hike_mult"]) if args.get("custom_margin_hike_mult") is not None else None,
-                custom_fx_shock_pct=float(args["custom_fx_shock_pct"]) if args.get("custom_fx_shock_pct") is not None else None,
+                custom_spy_shock_pct=spy_s,
+                custom_margin_hike_mult=mh_m,
+                custom_fx_shock_pct=fx_s,
             )
-            return res.model_dump()
+            out = res.model_dump()
+            if ev:
+                out["macro_event_applied"] = ev.model_dump()
+            return out
 
         if name == "analyze_fx_and_currency_liquidity":
             res = self.fx_manager.analyze(self.broker)

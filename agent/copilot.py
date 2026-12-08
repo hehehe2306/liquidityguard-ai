@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.prompts import CRO_SYSTEM_PROMPT
 from agent.tools import AgentToolExecutor, get_claude_tools, get_gemini_tools
 from core.broker_base import BrokerAdapter
+from core.macro_context import MacroContextProvider
 from core.market_data import DEFAULT_ASSET_CATALOG, MarketDataProvider
 from core.models import OrderProposal
 
@@ -114,8 +115,9 @@ class LiquidityGuardCopilot:
         market_data: MarketDataProvider,
         chat_history: Optional[List[Dict[str, str]]] = None,
         previous_gemini_interaction_id: Optional[str] = None,
+        macro_provider: Optional[MacroContextProvider] = None,
     ) -> CopilotTurnResponse:
-        executor = AgentToolExecutor(broker=broker, market_data=market_data)
+        executor = AgentToolExecutor(broker=broker, market_data=market_data, macro_provider=macro_provider)
 
         if self.provider == "gemini" and self.gemini_api_key:
             try:
@@ -306,6 +308,55 @@ class LiquidityGuardCopilot:
             "REJECT": "🔴 紅燈攔截",
             "UNAVAILABLE": "⚪ 資料不足停用",
         }
+
+        # 情境 M：總經與股市價格傳導分析（升息 / 殖利率 / VIX / DXY / CPI / 日圓套利）
+        if any(k in user_message for k in ["總經", "經濟", "升息", "殖利率", "VIX", "vix", "美元指數", "DXY", "CPI", "通膨", "套利", "傳導", "2022", "2024"]):
+            macro_res = json.loads(executor.execute("get_macro_market_context", {}))
+            ms = macro_res["macro_snapshot"]
+            if any(k in user_message for k in ["日圓", "套利", "2024"]):
+                ev_key = "2024_yen_carry"
+            elif any(k in user_message for k in ["CPI", "財報", "跳空"]):
+                ev_key = "cpi_earnings_gap"
+            elif "2020" in user_message:
+                ev_key = "2020_liquidity_crunch"
+            else:
+                ev_key = "2022_fed_hike"
+            stress = json.loads(executor.execute("run_portfolio_stress_test", {"macro_event_key": ev_key}))
+            ev_info = stress.get("macro_event_applied", {})
+            vix_t = f"{ms['vix']:.1f}" if ms.get("vix") is not None else "缺資料"
+            us10y_t = f"{ms['us10y_yield_pct']:.2f}%" if ms.get("us10y_yield_pct") is not None else "缺資料"
+            dxy_t = f"{ms['dxy_index']:.1f}" if ms.get("dxy_index") is not None else "缺資料"
+            apr_t = f"{ms['ibkr_usd_margin_apr_est']:.2f}%" if ms.get("ibkr_usd_margin_apr_est") is not None else "未設定"
+            target_row = next(
+                (r for r in stress["scenarios"] if r["scenario_label"] == stress["target_scenario_evaluated"]),
+                stress["scenarios"][-1],
+            )
+            lines = [
+                f"### 🌐 總經與股市價格傳導分析（{ms.get('regime_label', '')}）",
+                "",
+                "| 總經基準指標 | 目前數值 | 資料來源 | 對 IBKR 帳戶之傳導路徑 |",
+                "| :--- | :---: | :---: | :--- |",
+                f"| **CBOE VIX 恐慌指數** | `{vix_t}` | `{ms['data_sources'].get('vix', 'missing')}` | 隱含波動率上升 → 隔夜跳空放大、券商調高保證金 |",
+                f"| **美國 10 年公債殖利率** | `{us10y_t}` | `{ms['data_sources'].get('us10y_yield_pct', 'missing')}` | 折現率上升 → 壓縮高 Beta 成長股估值、融資利率墊高 |",
+                f"| **美元指數 (DXY)** | `{dxy_t}` | `{ms['data_sources'].get('dxy_index', 'missing')}` | 強美元 → 非美抵押現金 (TWD/JPY) 折合美元縮水 |",
+                f"| **估算 IBKR 美元融資利率** | `{apr_t}` | `{ms['data_sources'].get('ibkr_usd_margin_apr_est', 'missing')}` | 基準利率 + 1.50%（負美元借款之年化利息成本） |",
+                "",
+                f"#### 📉 對應歷史經濟事件試算：{ev_info.get('name', ev_key)}",
+                f"- **總經觸發因子**：{ev_info.get('macro_driver', '')}",
+                f"- **經濟面傳導鏈**：{ev_info.get('transmission_chain', '')}",
+                f"- **對目前帳戶之衝擊試算**（SPY `{ev_info.get('spy_shock_pct', 0):+.1f}%` / 保證金 `{ev_info.get('margin_hike_mult', 1):.2f}x` / 匯率 `-{ev_info.get('fx_shock_pct', 0):.0f}%`）：",
+                f"  - 壓力後預估淨值 (NLV)：`${target_row['projected_nlv']:,.0f}` ｜ 預估超額流動性：`${target_row['projected_excess_liquidity']:,.0f}`（Cushion `{target_row['projected_cushion_pct']:.1f}%`）",
+                f"  - 距離自訂 15% 門檻之流動性缺口：`${stress['liquidity_shortfall_usd']:,.0f}`",
+            ]
+            for note in ms.get("transmission_notes", []):
+                lines.append(f"- {note}")
+            return CopilotTurnResponse(
+                reply_markdown="\n".join(lines),
+                provider_used="規則引擎（非 AI）",
+                is_rule_engine=True,
+                tool_calls_made=executor.audit_logs,
+                staged_orders=executor.staged_orders,
+            )
 
         # 情境 A：網格交易規劃 / 破網測試
         if any(k in user_message for k in ["網格", "grid", "Grid", "破網"]):

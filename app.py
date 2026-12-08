@@ -22,6 +22,7 @@ from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
 from core.ib_live_adapter import LiveIBAdapter
 from core.ib_mock_adapter import MockIBAdapter, SCENARIO_DESCRIPTIONS
+from core.macro_context import HISTORICAL_MACRO_EVENTS, MacroContextProvider
 from core.market_data import DEFAULT_ASSET_CATALOG, MarketDataProvider
 from core.models import OrderProposal, OrderSide, OrderType, RiskVerdict, source_label
 from core.risk_engine import (
@@ -155,6 +156,8 @@ def render_fin_table(rows: List[Dict[str, Any]]) -> None:
 def init_state() -> None:
     if "market_data" not in st.session_state or not hasattr(st.session_state.market_data, "data_mode"):
         st.session_state.market_data = MarketDataProvider(data_mode="demo")
+    if "macro_provider" not in st.session_state:
+        st.session_state.macro_provider = MacroContextProvider()
     if "mock_broker" not in st.session_state or not hasattr(st.session_state.mock_broker, "get_quote"):
         st.session_state.mock_broker = MockIBAdapter(
             st.session_state.market_data,
@@ -650,7 +653,7 @@ tab_ai, tab_gate, tab_grid, tab_stress, tab_fx = st.tabs(
         "🤖 AI 風控助理對話 & 審批",
         "🚦 下單前風控守門員 (What-If)",
         "🕸️ 美股動態網格 + 破網停損",
-        "🌪️ 持倉壓力測試 & 減倉試算",
+        "🌐 總經事件壓力測試 & 減倉試算",
         "💱 外匯保證金 & 跨幣別水位",
     ]
 )
@@ -708,8 +711,8 @@ with tab_ai:
         quick_prompt = "NVDA 今天短線急拉，我想買進 450 股 NVDA，請幫我檢核下單前後的超額流動性與風險門檻變化。"
     if r1_c2.button("🕸️ 網格破網測試：TSLA 網格每格 45 股", width="stretch"):
         quick_prompt = "我想開 TSLA 美股網格交易，設定每格買入 45 股（共 8 格），幫我測試跌破網格時維持率撐不撐得住？"
-    if r2_c1.button("🌪️ 閃崩壓力測試與減倉試算排序", width="stretch"):
-        quick_prompt = "幫我對目前帳戶做全套流動性健檢與黑天鵝壓力測試，並依自訂門檻列出減倉試算排序。"
+    if r2_c1.button("🌐 總經傳導分析：2022 升息與 VIX 衝擊", width="stretch"):
+        quick_prompt = "請結合目前 VIX、美國 10 年公債殖利率與美元指數，試算「2022 聯準會暴力升息」情境下對目前帳戶的傳導影響與流動性缺口。"
     if r2_c2.button("💱 跨幣別負美元與匯率雙殺診斷", width="stretch"):
         quick_prompt = "請分析我帳戶裡的外匯與跨幣別現金水位，有沒有負美元融資利息或股匯雙殺風險？該怎麼換匯平帳？"
 
@@ -788,6 +791,7 @@ with tab_ai:
                     market_data=market_data,
                     chat_history=st.session_state.chat_messages[:-1],
                     previous_gemini_interaction_id=st.session_state.gemini_prev_id,
+                    macro_provider=st.session_state.macro_provider,
                 )
             st.markdown(turn_res.reply_markdown)
             if turn_res.gemini_interaction_id:
@@ -1102,14 +1106,93 @@ with tab_grid:
 
 
 # ======================================================================
-# Tab 4: 持倉壓力測試與最佳化動態減倉建議
+# Tab 4: 總經與股市價格傳導脈絡 ＋ 歷史經濟事件壓力測試與減倉試算
 # ======================================================================
 with tab_stress:
-    st.markdown("#### 🌪️ 持倉壓力測試（官方保證金雙公式校準＋缺 Beta 區間估算）與動態減倉清單")
+    macro_provider: MacroContextProvider = st.session_state.macro_provider
+    macro_snap = macro_provider.get_snapshot(market_data.data_mode)
+
+    st.markdown("#### 🌐 總經環境基準與經濟面傳導脈絡（利率 · 波動率 · 匯率 ➔ IBKR 保證金）")
+    mc1, mc2, mc3, mc4 = st.columns(4)
+    mc1.metric(
+        "CBOE VIX 恐慌指數",
+        f"{macro_snap.vix:.1f}" if macro_snap.vix is not None else "缺資料",
+        f"來源：{source_label(macro_snap.data_sources.get('vix', 'missing'))}",
+    )
+    mc2.metric(
+        "美國 10 年公債殖利率",
+        f"{macro_snap.us10y_yield_pct:.2f}%" if macro_snap.us10y_yield_pct is not None else "缺資料",
+        f"來源：{source_label(macro_snap.data_sources.get('us10y_yield_pct', 'missing'))}",
+    )
+    mc3.metric(
+        "美元指數 (DXY)",
+        f"{macro_snap.dxy_index:.1f}" if macro_snap.dxy_index is not None else "缺資料",
+        f"來源：{source_label(macro_snap.data_sources.get('dxy_index', 'missing'))}",
+    )
+    mc4.metric(
+        "估算 IBKR 美元融資利率",
+        f"{macro_snap.ibkr_usd_margin_apr_est:.2f}%" if macro_snap.ibkr_usd_margin_apr_est is not None else "未設定",
+        f"狀態：{macro_snap.regime_label.split(' ')[0]}",
+    )
+
+    with st.expander("📖 查看總經變數 → 股價／匯率／保證金傳導說明（並可自訂總經基準假設）", expanded=False):
+        for m_note in macro_snap.transmission_notes:
+            st.markdown(f"- {m_note}")
+        st.caption("✏️ 若需測試不同利率或波動環境，可直接調整下方總經基準並套用：")
+        me1, me2, me3, me4 = st.columns(4)
+        in_vix = me1.number_input("自訂 VIX", min_value=5.0, max_value=100.0, value=float(macro_snap.vix or 18.5), step=1.0)
+        in_10y = me2.number_input("自訂 US10Y (%)", min_value=0.0, max_value=12.0, value=float(macro_snap.us10y_yield_pct or 4.25), step=0.25)
+        in_dxy = me3.number_input("自訂 DXY", min_value=70.0, max_value=140.0, value=float(macro_snap.dxy_index or 105.2), step=1.0)
+        in_fed = me4.number_input("自訂 Fed 基準利率 (%)", min_value=0.0, max_value=12.0, value=float(macro_snap.fed_funds_rate_pct or 4.50), step=0.25)
+        if st.button("💾 套用自訂總經基準", key="save_macro_btn"):
+            macro_provider.set_custom_macro(vix=in_vix, us10y_yield_pct=in_10y, dxy_index=in_dxy, fed_funds_rate_pct=in_fed)
+            st.toast("已更新總經基準假設", icon="🌐")
+            st.rerun()
+
+    st.markdown("#### 🌪️ 真實歷史經濟事件壓力測試（官方保證金雙公式校準＋缺 Beta 區間估算）")
+    ev_keys = ["custom"] + list(HISTORICAL_MACRO_EVENTS.keys())
+    selected_ev_key = st.selectbox(
+        "選擇歷史經濟事件劇本（自動帶入對應 SPY 跌幅、保證金倍數與匯率衝擊，或選自訂滑桿）",
+        options=ev_keys,
+        index=1,
+        format_func=lambda k: (
+            "🎛️ 手動自訂滑桿參數"
+            if k == "custom"
+            else f"📉 {HISTORICAL_MACRO_EVENTS[k].name}（{HISTORICAL_MACRO_EVENTS[k].period}）"
+        ),
+    )
+    active_ev = HISTORICAL_MACRO_EVENTS.get(selected_ev_key)
+    if active_ev is not None:
+        usd_debt = abs(min(0.0, next((c.cash_balance for c in currencies if c.currency == "USD"), 0.0)))
+        extra_rate_cost = usd_debt * (active_ev.rate_hike_bps / 10000.0) if active_ev.rate_hike_bps > 0 else 0.0
+        gap_loss_est = sum(
+            abs(p.quantity) * (p.atr_14 * active_ev.gap_atr_mult)
+            for p in positions
+            if p.asset_class.value == "STK" and p.atr_14 is not None
+        )
+        st.markdown(
+            f"<div class='philosophy-banner'>"
+            f"<b>📊 經濟面觸發因子（{html.escape(active_ev.period)}）：</b>{html.escape(active_ev.macro_driver)}<br>"
+            f"<b>🔗 金融傳導機制：</b>{html.escape(active_ev.transmission_chain)}<br>"
+            f"<b>📌 附加量化影響：</b>"
+            f"事件日隔夜跳空假設 <code>{active_ev.gap_atr_mult:.1f}x ATR</code>（現有股票持倉單日跳空風險估計 <code>${gap_loss_est:,.0f}</code>）"
+            + (
+                f" ｜ 升息 <code>+{active_ev.rate_hike_bps} bps</code> 使目前負美元借款額外增加年息約 <code>${extra_rate_cost:,.0f}/年</code>"
+                if active_ev.rate_hike_bps > 0 and usd_debt > 0
+                else ""
+            )
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+    def_spy = float(active_ev.spy_shock_pct) if active_ev else -20.0
+    def_mh = float(active_ev.margin_hike_mult) if active_ev else 1.50
+    def_fx = float(active_ev.fx_shock_pct) if active_ev else 8.0
+
     sc1, sc2, sc3, sc4 = st.columns(4)
-    custom_spy = sc1.slider("自訂大盤 (SPY) 跌幅 (%)", min_value=-60.0, max_value=0.0, value=-20.0, step=1.0)
-    custom_mh = sc2.slider("IB 調升維持保證金倍數", min_value=1.0, max_value=4.0, value=1.50, step=0.10)
-    custom_fx_s = sc3.slider("非美抵押貨幣貶值幅度 (%)", min_value=0.0, max_value=40.0, value=8.0, step=1.0)
+    custom_spy = sc1.slider("大盤 (SPY) 跌幅 (%)", min_value=-60.0, max_value=0.0, value=def_spy, step=0.5, key=f"spy_{selected_ev_key}")
+    custom_mh = sc2.slider("IB 調升維持保證金倍數", min_value=1.0, max_value=4.0, value=def_mh, step=0.05, key=f"mh_{selected_ev_key}")
+    custom_fx_s = sc3.slider("非美抵押貨幣貶值幅度 (%)", min_value=0.0, max_value=40.0, value=def_fx, step=1.0, key=f"fx_{selected_ev_key}")
     pos_scale = sc4.slider(
         "模擬融資擴倉倍數 (What-If 槓桿)",
         min_value=1.0,
