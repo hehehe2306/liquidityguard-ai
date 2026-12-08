@@ -361,8 +361,9 @@ class LiquidityGuardCopilot:
                 lines.append("#### 📅 近期重點會議與持倉財報日曆（事件跳空風險預警）")
                 for ev in upcoming[:6]:
                     held_tag = " 【目前持倉】" if ev.get("is_held_position") else ""
+                    wd_str = f" {ev.get('weekday_zh', '')}" if ev.get("weekday_zh") else ""
                     lines.append(
-                        f"- **`D-{ev.get('days_until', '?')}` ({ev['event_date']})** {ev['title']}{held_tag} — 預期跳空 `{ev['expected_gap_atr_mult']:.1f}x ATR`（{ev['impact_note']}）"
+                        f"- **`D-{ev.get('days_until', '?')}` ({ev['event_date']}{wd_str})** {ev['title']}{held_tag} — 預期跳空 `{ev['expected_gap_atr_mult']:.1f}x ATR`（{ev['impact_note']}）"
                     )
                 lines.append("")
             lines.extend(

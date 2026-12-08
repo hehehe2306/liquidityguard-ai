@@ -1273,7 +1273,7 @@ with tab_stress:
     imminent_evs = [e for e in upcoming_evs if e.days_until is not None and e.days_until <= 14]
     if imminent_evs:
         imm_txt = " ｜ ".join(
-            f"**D-{e.days_until} ({e.event_date})** {e.title}" + (" ⭐持倉" if e.is_held_position else "")
+            f"**D-{e.days_until} ({e.event_date} {e.weekday_zh})** {e.title}" + (" ⭐持倉" if e.is_held_position else "")
             for e in imminent_evs[:4]
         )
         st.warning(f"⏰ **未來 14 天內高波動事件預警**：{imm_txt}")
@@ -1283,7 +1283,7 @@ with tab_stress:
             [
                 {
                     "倒數": f"D-{e.days_until}" if e.days_until is not None else "-",
-                    "日期": e.event_date,
+                    "日期": f"{e.event_date} ({e.weekday_zh})" if e.weekday_zh else e.event_date,
                     "類型": e.category,
                     "事件名稱": f"⭐ {e.title}" if e.is_held_position else e.title,
                     "關聯標的": f"{e.symbol} (目前持倉)" if e.is_held_position else (e.symbol or "總經全市場"),

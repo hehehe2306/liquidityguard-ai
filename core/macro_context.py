@@ -75,6 +75,7 @@ class CalendarEvent(BaseModel):
     impact_note: str = Field(..., description="對股價、匯率或 IBKR 保證金之潛在影響說明")
     source: str = Field("schedule_ref", description="來源代碼：schedule_ref / demo / custom")
     days_until: Optional[int] = Field(None, description="距離今天尚餘天數")
+    weekday_zh: str = Field("", description="中文星期幾（如 週四）")
     is_held_position: bool = Field(False, description="是否為目前帳上持有之標的")
 
 
@@ -351,9 +352,11 @@ class MacroContextProvider:
                 continue
             delta = (ev_d - ref_day).days
             if 0 <= delta <= days_ahead:
+                wd_zh = ("週一", "週二", "週三", "週四", "週五", "週六", "週日")[ev_d.weekday()]
                 copy_ev = ev.model_copy(
                     update={
                         "days_until": delta,
+                        "weekday_zh": wd_zh,
                         "is_held_position": bool(ev.symbol and ev.symbol.upper() in held_set),
                     }
                 )
