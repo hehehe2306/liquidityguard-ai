@@ -309,13 +309,21 @@ class LiquidityGuardCopilot:
             "UNAVAILABLE": "⚪ 資料不足停用",
         }
 
-        # 情境 M：總經與股市價格傳導分析（升息 / 殖利率 / VIX / DXY / CPI / 日圓套利）
-        if any(k in user_message for k in ["總經", "經濟", "升息", "殖利率", "VIX", "vix", "美元指數", "DXY", "CPI", "通膨", "套利", "傳導", "2022", "2024"]):
+        # 情境 M：五大總經支柱、股市價格傳導與未來財報／會議日曆
+        if any(
+            k in user_message
+            for k in [
+                "總經", "經濟", "升息", "殖利率", "VIX", "vix", "美元指數", "DXY", "CPI", "通膨",
+                "套利", "傳導", "2022", "2024", "財報", "會議", "FOMC", "日曆", "行程",
+                "非農", "失業率", "利差", "信用", "縮表", "QT", "QE",
+            ]
+        ):
             macro_res = json.loads(executor.execute("get_macro_market_context", {}))
             ms = macro_res["macro_snapshot"]
+            upcoming = macro_res.get("upcoming_events", [])
             if any(k in user_message for k in ["日圓", "套利", "2024"]):
                 ev_key = "2024_yen_carry"
-            elif any(k in user_message for k in ["CPI", "財報", "跳空"]):
+            elif any(k in user_message for k in ["CPI", "財報", "跳空", "FOMC"]):
                 ev_key = "cpi_earnings_gap"
             elif "2020" in user_message:
                 ev_key = "2020_liquidity_crunch"
@@ -327,27 +335,46 @@ class LiquidityGuardCopilot:
             us10y_t = f"{ms['us10y_yield_pct']:.2f}%" if ms.get("us10y_yield_pct") is not None else "缺資料"
             dxy_t = f"{ms['dxy_index']:.1f}" if ms.get("dxy_index") is not None else "缺資料"
             apr_t = f"{ms['ibkr_usd_margin_apr_est']:.2f}%" if ms.get("ibkr_usd_margin_apr_est") is not None else "未設定"
+            cpi_t = f"{ms['cpi_yoy_pct']:.2f}%" if ms.get("cpi_yoy_pct") is not None else "缺資料"
+            unemp_t = f"{ms['unemployment_rate_pct']:.1f}%" if ms.get("unemployment_rate_pct") is not None else "缺資料"
+            spread_t = f"{ms['yield_spread_10y2y_pct']:+.2f}%" if ms.get("yield_spread_10y2y_pct") is not None else "缺資料"
+            hy_t = f"{ms['hy_credit_spread_pct']:.2f}%" if ms.get("hy_credit_spread_pct") is not None else "缺資料"
+            walcl_t = f"${ms['fed_balance_sheet_trillion']:.2f}T ({ms.get('fed_qt_qe_status', '')})" if ms.get("fed_balance_sheet_trillion") is not None else "缺資料"
             target_row = next(
                 (r for r in stress["scenarios"] if r["scenario_label"] == stress["target_scenario_evaluated"]),
                 stress["scenarios"][-1],
             )
             lines = [
-                f"### 🌐 總經與股市價格傳導分析（{ms.get('regime_label', '')}）",
+                f"### 🌐 五大總經支柱與股市價格傳導分析（{ms.get('regime_label', '')}）",
                 "",
-                "| 總經基準指標 | 目前數值 | 資料來源 | 對 IBKR 帳戶之傳導路徑 |",
+                "| 總經指標 | 目前數值 | 資料來源 | 對股價與 IBKR 保證金之傳導路徑 |",
                 "| :--- | :---: | :---: | :--- |",
-                f"| **CBOE VIX 恐慌指數** | `{vix_t}` | `{ms['data_sources'].get('vix', 'missing')}` | 隱含波動率上升 → 隔夜跳空放大、券商調高保證金 |",
-                f"| **美國 10 年公債殖利率** | `{us10y_t}` | `{ms['data_sources'].get('us10y_yield_pct', 'missing')}` | 折現率上升 → 壓縮高 Beta 成長股估值、融資利率墊高 |",
-                f"| **美元指數 (DXY)** | `{dxy_t}` | `{ms['data_sources'].get('dxy_index', 'missing')}` | 強美元 → 非美抵押現金 (TWD/JPY) 折合美元縮水 |",
-                f"| **估算 IBKR 美元融資利率** | `{apr_t}` | `{ms['data_sources'].get('ibkr_usd_margin_apr_est', 'missing')}` | 基準利率 + 1.50%（負美元借款之年化利息成本） |",
+                f"| **CPI 通膨年增率 / 融資利率** | `{cpi_t}` / `{apr_t}` | `{ms['data_sources'].get('cpi_yoy_pct', 'missing')}` / `{ms['data_sources'].get('fed_funds_rate_pct', 'missing')}` | 通膨與基準利率 → 成長股折現率與負美元年息成本 |",
+                f"| **美國失業率 (UNRATE)** | `{unemp_t}` | `{ms['data_sources'].get('unemployment_rate_pct', 'missing')}` | 就業轉弱 → 景氣衰退定價與企業獲利下修 |",
+                f"| **10Y 殖利率 / 10Y-2Y 利差** | `{us10y_t}` / `{spread_t}` | `{ms['data_sources'].get('us10y_yield_pct', 'missing')}` / `{ms['data_sources'].get('yield_spread_10y2y_pct', 'missing')}` | 殖利率倒掛警訊與無風險折現基準 |",
+                f"| **高收益債信用利差 (HY)** | `{hy_t}` | `{ms['data_sources'].get('hy_credit_spread_pct', 'missing')}` | 信用利差擴大 → 資金撤離風險資產 |",
+                f"| **VIX 恐慌指數 / 美元指數 DXY** | `{vix_t}` / `{dxy_t}` | `{ms['data_sources'].get('vix', 'missing')}` / `{ms['data_sources'].get('dxy_index', 'missing')}` | 隔夜跳空放大＋非美抵押現金折損 |",
+                f"| **Fed 資產負債表 (WALCL)** | `{walcl_t}` | `{ms['data_sources'].get('fed_balance_sheet_trillion', 'missing')}` | 縮表 QT 收縮市場活水、高槓桿標的波動放大 |",
                 "",
-                f"#### 📉 對應歷史經濟事件試算：{ev_info.get('name', ev_key)}",
-                f"- **總經觸發因子**：{ev_info.get('macro_driver', '')}",
-                f"- **經濟面傳導鏈**：{ev_info.get('transmission_chain', '')}",
-                f"- **對目前帳戶之衝擊試算**（SPY `{ev_info.get('spy_shock_pct', 0):+.1f}%` / 保證金 `{ev_info.get('margin_hike_mult', 1):.2f}x` / 匯率 `-{ev_info.get('fx_shock_pct', 0):.0f}%`）：",
-                f"  - 壓力後預估淨值 (NLV)：`${target_row['projected_nlv']:,.0f}` ｜ 預估超額流動性：`${target_row['projected_excess_liquidity']:,.0f}`（Cushion `{target_row['projected_cushion_pct']:.1f}%`）",
-                f"  - 距離自訂 15% 門檻之流動性缺口：`${stress['liquidity_shortfall_usd']:,.0f}`",
             ]
+            if upcoming:
+                lines.append("#### 📅 近期重點會議與持倉財報日曆（事件跳空風險預警）")
+                for ev in upcoming[:6]:
+                    held_tag = " 【目前持倉】" if ev.get("is_held_position") else ""
+                    lines.append(
+                        f"- **`D-{ev.get('days_until', '?')}` ({ev['event_date']})** {ev['title']}{held_tag} — 預期跳空 `{ev['expected_gap_atr_mult']:.1f}x ATR`（{ev['impact_note']}）"
+                    )
+                lines.append("")
+            lines.extend(
+                [
+                    f"#### 📉 對應歷史經濟事件試算：{ev_info.get('name', ev_key)}",
+                    f"- **總經觸發因子**：{ev_info.get('macro_driver', '')}",
+                    f"- **經濟面傳導鏈**：{ev_info.get('transmission_chain', '')}",
+                    f"- **對目前帳戶之衝擊試算**（SPY `{ev_info.get('spy_shock_pct', 0):+.1f}%` / 保證金 `{ev_info.get('margin_hike_mult', 1):.2f}x` / 匯率 `-{ev_info.get('fx_shock_pct', 0):.0f}%`）：",
+                    f"  - 壓力後預估淨值 (NLV)：`${target_row['projected_nlv']:,.0f}` ｜ 預估超額流動性：`${target_row['projected_excess_liquidity']:,.0f}`（Cushion `{target_row['projected_cushion_pct']:.1f}%`）",
+                    f"  - 距離自訂 15% 門檻之流動性缺口：`${stress['liquidity_shortfall_usd']:,.0f}`",
+                ]
+            )
             for note in ms.get("transmission_notes", []):
                 lines.append(f"- {note}")
             return CopilotTurnResponse(

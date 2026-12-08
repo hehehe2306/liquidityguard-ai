@@ -100,7 +100,7 @@ RAW_TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_macro_market_context",
-        "description": "【總經與股市價格傳導脈絡】讀取目前總經基準指標（VIX 恐慌指數、美國 10 年公債殖利率 US10Y、美元指數 DXY、基準利率與估算 IBKR 美元融資利率），並列出真實歷史經濟事件劇本與經濟面→股價／匯率／保證金之傳導機制。",
+        "description": "【五大總經支柱與未來事件日曆】讀取完整五大總經指標（VIX、CPI 通膨年增率、NY Fed/FRED 官方 EFFR 與 IBKR 融資利率、失業率、10Y 美債殖利率、10Y-2Y 殖利率差、高收益債信用利差、美元指數 DXY、聯準會資產負債表 QT/QE）、未來財報與 FOMC/CPI/非農會議日曆，以及真實歷史經濟事件劇本。",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -271,8 +271,11 @@ class AgentToolExecutor:
 
         if name == "get_macro_market_context":
             snap = self.macro_provider.get_snapshot(self.market_data.data_mode)
+            held_syms = [p.symbol for p in self.broker.get_positions()]
+            upcoming = self.macro_provider.get_upcoming_events(held_symbols=held_syms, days_ahead=90)
             return {
                 "macro_snapshot": snap.model_dump(),
+                "upcoming_events": [ev.model_dump() for ev in upcoming],
                 "historical_events": [ev.model_dump() for ev in HISTORICAL_MACRO_EVENTS.values()],
             }
 

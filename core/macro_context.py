@@ -1,34 +1,46 @@
-"""Macroeconomic & market regime context provider (VIX, US10Y yield, DXY, Fed Funds -> IBKR margin transmission).
+"""Macroeconomic 5-pillar regime provider (NY Fed EFFR, FRED official CSV, Yahoo live) & Upcoming Event Calendar.
 
-Provides transparent, source-tagged macro benchmarks (demo / live Yahoo / custom) and grounded historical
-economic stress scenarios (2022 Fed Hike, 2024 Yen Carry Unwind, CPI/Earnings Gap, 2020 Liquidity Crunch)
-to connect macroeconomic variables to stock valuation/Beta, FX collateral, and IBKR margin borrowing costs.
+Connects all 5 macroeconomic pillars (Inflation/Rates, Growth/Employment, Bond/Credit Risk, FX/DXY,
+Fed Liquidity QT/QE) plus upcoming FOMC/CPI/NFP/Earnings calendar directly to IBKR margin & gap risk.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
 import json
-import urllib.request
-from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
+import urllib.request
 
 from pydantic import BaseModel, Field
 
 
 class MacroSnapshot(BaseModel):
-    """總經與市場環境基準快照（逐欄位標明來源：demo / yahoo / custom / missing）。"""
+    """五大總經支柱與市場環境基準快照（逐欄位標明來源：nyfed / fred / yahoo / demo / custom / missing）。"""
 
+    # 支柱 1：通膨與貨幣政策 + 市場波動
     vix: Optional[float] = Field(None, description="CBOE VIX 恐慌指數（反映隱含年化波動率）")
-    us10y_yield_pct: Optional[float] = Field(None, description="美國 10 年期公債殖利率 (%)")
-    dxy_index: Optional[float] = Field(None, description="美元指數 (DXY)")
-    fed_funds_rate_pct: Optional[float] = Field(None, description="聯邦基準利率 EFFR (%)")
+    cpi_yoy_pct: Optional[float] = Field(None, description="美國 CPI 通膨年增率 YoY (%)")
+    fed_funds_rate_pct: Optional[float] = Field(None, description="聯邦有效基金利率 EFFR (%)")
     fed_effective_date: Optional[str] = Field(None, description="EFFR 官方生效日期 (YYYY-MM-DD)")
     ibkr_usd_margin_apr_est: Optional[float] = Field(
         None, description="估算 IBKR 美元融資利率 (EFFR + 1.50% Tier-1 參考加碼)"
     )
+    # 支柱 2：經濟成長與就業
+    unemployment_rate_pct: Optional[float] = Field(None, description="美國官方失業率 UNRATE (%)")
+    # 支柱 3：債市與信用風險
+    us10y_yield_pct: Optional[float] = Field(None, description="美國 10 年期公債殖利率 (%)")
+    yield_spread_10y2y_pct: Optional[float] = Field(None, description="10 年期減 2 年期美債殖利率差 T10Y2Y (%)")
+    hy_credit_spread_pct: Optional[float] = Field(None, description="高收益債信用利差 BAMLH0A0HYM2 (%)")
+    # 支柱 4：匯率與跨國資金流
+    dxy_index: Optional[float] = Field(None, description="美元指數 (DXY)")
+    # 支柱 5：市場總流動性（Fed 資產負債表）
+    fed_balance_sheet_trillion: Optional[float] = Field(None, description="聯準會資產負債表總規模 WALCL (兆美元)")
+    fed_qt_qe_status: str = Field("未判定", description="近 13 週資產負債表變化：縮表 QT / 擴表 QE / 持平")
+
     data_sources: Dict[str, str] = Field(default_factory=dict)
     as_of_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
-    regime_label: str = Field("常態基準環境", description="依 VIX 與利率水準歸類之市場狀態標籤")
+    regime_label: str = Field("常態基準環境", description="依 VIX、利率與信用利差歸類之市場狀態標籤")
     transmission_notes: List[str] = Field(default_factory=list, description="總經變數對股價、外匯與保證金之傳導機制說明")
 
 
@@ -45,6 +57,20 @@ class MacroStressEvent(BaseModel):
     gap_atr_mult: float = Field(2.0, description="事件日隔夜跳空相對於平時 14 日 ATR 之倍數")
     macro_driver: str = Field(..., description="總經與市場觸發因子")
     transmission_chain: str = Field(..., description="經濟面 → 股價／匯率／利率 → IBKR 保證金衝擊傳導鏈")
+
+
+class CalendarEvent(BaseModel):
+    """未來重大總經會議、經濟數據或公司財報事件（事件跳空風險預警）。"""
+
+    event_date: str = Field(..., description="事件日期 YYYY-MM-DD")
+    title: str = Field(..., description="事件名稱，如 FOMC 利率決議、美國 CPI、NVDA 財報")
+    category: str = Field(..., description="事件分類：FOMC 利率決議 / CPI 通膨數據 / 非農就業 NFP / PCE 通膨 / 公司財報 / 自訂事件")
+    symbol: Optional[str] = Field(None, description="若為個股財報，標示對應標的代號（如 NVDA, AAPL）")
+    expected_gap_atr_mult: float = Field(3.0, description="事件日歷史常見跳空倍數（相對於平時 14 日 ATR）")
+    impact_note: str = Field(..., description="對股價、匯率或 IBKR 保證金之潛在影響說明")
+    source: str = Field("schedule_ref", description="來源代碼：schedule_ref / demo / custom")
+    days_until: Optional[int] = Field(None, description="距離今天尚餘天數")
+    is_held_position: bool = Field(False, description="是否為目前帳上持有之標的")
 
 
 HISTORICAL_MACRO_EVENTS: Dict[str, MacroStressEvent] = {
@@ -114,18 +140,121 @@ HISTORICAL_MACRO_EVENTS: Dict[str, MacroStressEvent] = {
 # 示範基準值（於 demo / 雲端公開模式明確標示為「示範資料」，絕不偽裝為即時報價）
 DEMO_MACRO_BENCHMARKS: Dict[str, float] = {
     "vix": 18.5,
+    "cpi_yoy_pct": 2.75,
+    "fed_funds_rate_pct": 3.89,
+    "unemployment_rate_pct": 4.0,
     "us10y_yield_pct": 4.25,
+    "yield_spread_10y2y_pct": 0.22,
+    "hy_credit_spread_pct": 3.55,
     "dxy_index": 105.2,
-    "fed_funds_rate_pct": 4.50,
+    "fed_balance_sheet_trillion": 6.74,
 }
 
 
+# 重大總經會議與經濟數據排程參考（FOMC / CPI / NFP / PCE）＋ 示範持倉標的財報排程
+DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
+    CalendarEvent(
+        event_date="2026-12-10",
+        title="美國 11 月 CPI 消費者物價指數公布 (BLS)",
+        category="CPI 通膨數據",
+        expected_gap_atr_mult=3.5,
+        impact_note="通膨高於預期時美債殖利率急升、高 Beta 科技股與長債 TLT 易出現盤前跳空。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2026-12-16",
+        title="聯準會 FOMC 利率決議與點陣圖公布",
+        category="FOMC 利率決議",
+        expected_gap_atr_mult=4.0,
+        impact_note="直接影響聯邦基準利率與 IBKR 美元融資成本，記者會期間股匯波動顯著放大。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2026-12-18",
+        title="日本央行 (BOJ) 利率決議會議",
+        category="央行會議",
+        expected_gap_atr_mult=3.0,
+        impact_note="影響美日利差與日圓套利交易資金流向，關聯 USD.JPY 外匯部位與 JPY 抵押價值。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2026-12-23",
+        title="美國核心 PCE 物價指數公布 (BEA)",
+        category="PCE 通膨",
+        expected_gap_atr_mult=2.5,
+        impact_note="聯準會最重視的通膨指標，影響市場對後續降息／升息路徑定價。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2027-01-08",
+        title="美國 12 月非農就業報告 (NFP) 與失業率",
+        category="非農就業 NFP",
+        expected_gap_atr_mult=3.5,
+        impact_note="就業大幅轉弱易觸發景氣衰退定價，企業獲利預期下修將壓抑大盤與高槓桿部位。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2027-01-13",
+        title="美國 12 月 CPI 消費者物價指數公布 (BLS)",
+        category="CPI 通膨數據",
+        expected_gap_atr_mult=3.5,
+        impact_note="年初通膨數據影響美債殖利率與高估值成長股折現率。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2027-01-27",
+        title="聯準會 FOMC 利率決議（2027 首次會議）",
+        category="FOMC 利率決議",
+        expected_gap_atr_mult=3.8,
+        impact_note="決定年初基準利率與縮表 (QT) 節奏，牽動市場總流動性與融資利率。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2027-01-28",
+        title="TSLA 季度財報公布（盤後）",
+        category="公司財報",
+        symbol="TSLA",
+        expected_gap_atr_mult=4.5,
+        impact_note="TSLA 財報盤後跳空常達 4~5 倍 ATR，高槓桿或未設停損部位易產生穿價滑損。",
+        source="demo",
+    ),
+    CalendarEvent(
+        event_date="2027-01-29",
+        title="AAPL 季度財報公布（盤後）",
+        category="公司財報",
+        symbol="AAPL",
+        expected_gap_atr_mult=3.0,
+        impact_note="權值龍頭財報指引牽動那斯達克與 SPY 整體風險偏好。",
+        source="demo",
+    ),
+    CalendarEvent(
+        event_date="2027-02-02",
+        title="PLTR 季度財報公布（盤後）",
+        category="公司財報",
+        symbol="PLTR",
+        expected_gap_atr_mult=5.0,
+        impact_note="高 Beta 成長股財報隔夜波動劇烈，盤後停損不易以預期價成交。",
+        source="demo",
+    ),
+    CalendarEvent(
+        event_date="2027-02-24",
+        title="NVDA 季度財報公布（盤後）",
+        category="公司財報",
+        symbol="NVDA",
+        expected_gap_atr_mult=4.5,
+        impact_note="AI 資本支出與半導體景氣風向球，常連動 TQQQ 與大盤科技板塊大幅跳空。",
+        source="demo",
+    ),
+]
+
+
 class MacroContextProvider:
-    """提供總經指標快照（支援 demo / live Yahoo+NYFed+FRED / custom 三模式，逐欄位標示來源）。"""
+    """提供五大總經支柱快照與未來財報／會議事件日曆（支援 demo / live NYFed+FRED+Yahoo / custom）。"""
 
     def __init__(self) -> None:
-        self._live_cache: Optional[tuple[str, Dict[str, Optional[float]], Dict[str, str], Optional[str]]] = None
+        self._live_cache: Optional[tuple[str, Dict[str, Optional[float]], Dict[str, str], Optional[str], str]] = None
         self.custom_overrides: Dict[str, Optional[float]] = {}
+        self.custom_calendar_events: List[CalendarEvent] = []
 
     def set_custom_macro(
         self,
@@ -133,32 +262,76 @@ class MacroContextProvider:
         us10y_yield_pct: Optional[float] = None,
         dxy_index: Optional[float] = None,
         fed_funds_rate_pct: Optional[float] = None,
+        cpi_yoy_pct: Optional[float] = None,
+        unemployment_rate_pct: Optional[float] = None,
+        yield_spread_10y2y_pct: Optional[float] = None,
+        hy_credit_spread_pct: Optional[float] = None,
+        fed_balance_sheet_trillion: Optional[float] = None,
     ) -> None:
         self.custom_overrides = {
             "vix": vix,
             "us10y_yield_pct": us10y_yield_pct,
             "dxy_index": dxy_index,
             "fed_funds_rate_pct": fed_funds_rate_pct,
+            "cpi_yoy_pct": cpi_yoy_pct,
+            "unemployment_rate_pct": unemployment_rate_pct,
+            "yield_spread_10y2y_pct": yield_spread_10y2y_pct,
+            "hy_credit_spread_pct": hy_credit_spread_pct,
+            "fed_balance_sheet_trillion": fed_balance_sheet_trillion,
         }
 
-    def _fetch_yahoo_last_close(self, yahoo_symbol: str) -> Optional[float]:
-        url = (
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
-            f"?interval=1d&range=5d"
+    def add_custom_calendar_event(
+        self,
+        event_date: str,
+        title: str,
+        category: str = "公司財報",
+        symbol: Optional[str] = None,
+        expected_gap_atr_mult: float = 4.0,
+        impact_note: str = "使用者自訂關注事件，建議留意事件前後保證金緩衝與跳空風險。",
+    ) -> None:
+        clean_sym = symbol.strip().upper() if symbol and symbol.strip() else None
+        self.custom_calendar_events.append(
+            CalendarEvent(
+                event_date=event_date.strip(),
+                title=title.strip(),
+                category=category,
+                symbol=clean_sym,
+                expected_gap_atr_mult=float(expected_gap_atr_mult),
+                impact_note=impact_note.strip() or "自訂事件",
+                source="custom",
+            )
         )
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            res = payload.get("chart", {}).get("result", [])
-            if not res:
-                return None
-            closes = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
-            valid = [float(c) for c in closes if c is not None and c > 0]
-            return round(valid[-1], 3) if valid else None
-        except Exception:
-            return None
 
+    def get_upcoming_events(
+        self,
+        held_symbols: Optional[List[str]] = None,
+        days_ahead: int = 90,
+        today: Optional[date] = None,
+    ) -> List[CalendarEvent]:
+        ref_day = today or datetime.now(timezone.utc).date()
+        held_set = {s.upper() for s in (held_symbols or [])}
+        all_events = list(DEFAULT_UPCOMING_CALENDAR) + list(self.custom_calendar_events)
+        upcoming: List[CalendarEvent] = []
+        for ev in all_events:
+            try:
+                ev_d = date.fromisoformat(ev.event_date)
+            except ValueError:
+                continue
+            delta = (ev_d - ref_day).days
+            if 0 <= delta <= days_ahead:
+                copy_ev = ev.model_copy(
+                    update={
+                        "days_until": delta,
+                        "is_held_position": bool(ev.symbol and ev.symbol.upper() in held_set),
+                    }
+                )
+                upcoming.append(copy_ev)
+        upcoming.sort(key=lambda e: (e.days_until if e.days_until is not None else 999, e.title))
+        return upcoming
+
+    # ------------------------------------------------------------------
+    # 官方公開端點解析器（純標準庫，可獨立做單元測試）
+    # ------------------------------------------------------------------
     @staticmethod
     def parse_nyfed_effr_json(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
         """解析紐約聯準會官方 Markets Data API 回傳之 EFFR JSON。"""
@@ -175,7 +348,7 @@ class MacroContextProvider:
 
     @staticmethod
     def parse_fred_effr_csv(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
-        """解析 FRED 公開 CSV（observation_date,EFFR），取最後一筆非空數值。"""
+        """解析 FRED 公開 CSV（observation_date,VALUE），取最後一筆非空數值。"""
         lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
         for ln in reversed(lines[1:]):
             parts = ln.split(",")
@@ -186,141 +359,267 @@ class MacroContextProvider:
                     continue
         return None, None
 
-    def _fetch_official_effr(self) -> Tuple[Optional[float], Optional[str], str]:
-        """優先抓取紐約聯準會官方 EFFR JSON，失敗時退回 FRED 官方公開 CSV（均免費免金鑰）。"""
-        nyfed_url = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
-        try:
-            req = urllib.request.Request(
-                nyfed_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                rate, eff_date = self.parse_nyfed_effr_json(resp.read().decode("utf-8"))
-            if rate is not None:
-                return rate, eff_date, "nyfed"
-        except Exception:
-            pass
+    @staticmethod
+    def parse_fred_yoy_csv(raw_text: str) -> Tuple[Optional[float], Optional[str]]:
+        """解析月頻指數 FRED CSV（如 CPIAUCSL），計算最新值對 12 個月前之年增率 YoY (%)。"""
+        valid: List[Tuple[str, float]] = []
+        for ln in raw_text.splitlines()[1:]:
+            parts = ln.strip().split(",")
+            if len(parts) >= 2 and parts[1] not in ("", "."):
+                try:
+                    valid.append((parts[0], float(parts[1])))
+                except ValueError:
+                    continue
+        if len(valid) < 13:
+            return None, None
+        latest_d, latest_v = valid[-1]
+        _, prev_yr_v = valid[-13]
+        if prev_yr_v <= 0:
+            return None, None
+        yoy = (latest_v / prev_yr_v - 1.0) * 100.0
+        return round(yoy, 2), latest_d
 
-        fred_url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=EFFR"
+    @staticmethod
+    def parse_fred_walcl_csv(raw_text: str) -> Tuple[Optional[float], str]:
+        """解析週頻聯準會資產負債表 WALCL（百萬美元），回傳（兆美元, 近 13 週 QT/QE 狀態）。"""
+        valid: List[float] = []
+        for ln in raw_text.splitlines()[1:]:
+            parts = ln.strip().split(",")
+            if len(parts) >= 2 and parts[1] not in ("", "."):
+                try:
+                    valid.append(float(parts[1]))
+                except ValueError:
+                    continue
+        if not valid:
+            return None, "缺資料"
+        latest_tril = round(valid[-1] / 1_000_000.0, 2)
+        if len(valid) >= 14:
+            delta_bn = (valid[-1] - valid[-14]) / 1_000.0  # 十億美元
+            if delta_bn <= -25.0:
+                status = f"縮表 QT (近季 {delta_bn:+.0f}B)"
+            elif delta_bn >= 25.0:
+                status = f"擴表 QE (近季 {delta_bn:+.0f}B)"
+            else:
+                status = f"大致持平 (近季 {delta_bn:+.0f}B)"
+        else:
+            status = "規模參考"
+        return latest_tril, status
+
+    def _fetch_text(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 6) -> Optional[str]:
+        req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
         try:
-            req = urllib.request.Request(fred_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                rate, eff_date = self.parse_fred_effr_csv(resp.read().decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8")
+        except Exception:
+            return None
+
+    def _fetch_yahoo_last_close(self, yahoo_symbol: str) -> Optional[float]:
+        raw = self._fetch_text(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1d&range=5d"
+        )
+        if not raw:
+            return None
+        try:
+            payload = json.loads(raw)
+            res = payload.get("chart", {}).get("result", [])
+            if not res:
+                return None
+            closes = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
+            valid = [float(c) for c in closes if c is not None and c > 0]
+            return round(valid[-1], 3) if valid else None
+        except Exception:
+            return None
+
+    def _fetch_official_effr(self) -> Tuple[Optional[float], Optional[str], str]:
+        raw_ny = self._fetch_text(
+            "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json",
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        )
+        if raw_ny:
+            try:
+                rate, eff_date = self.parse_nyfed_effr_json(raw_ny)
+                if rate is not None:
+                    return rate, eff_date, "nyfed"
+            except Exception:
+                pass
+        raw_fred = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=EFFR&cosd=2026-01-01")
+        if raw_fred:
+            rate, eff_date = self.parse_fred_effr_csv(raw_fred)
             if rate is not None:
                 return rate, eff_date, "fred"
-        except Exception:
-            pass
-
         return None, None, "missing"
 
-    def _get_live_macro(self) -> Tuple[Dict[str, Optional[float]], Dict[str, str], Optional[str]]:
+    def _fetch_fred_latest(self, series_id: str, cosd: str = "2025-06-01") -> Optional[float]:
+        raw = self._fetch_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={cosd}")
+        if not raw:
+            return None
+        val, _ = self.parse_fred_effr_csv(raw)
+        return val
+
+    def _fetch_fred_cpi_yoy(self) -> Optional[float]:
+        raw = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL&cosd=2024-01-01")
+        if not raw:
+            return None
+        yoy, _ = self.parse_fred_yoy_csv(raw)
+        return yoy
+
+    def _fetch_fred_walcl(self) -> Tuple[Optional[float], str]:
+        raw = self._fetch_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=WALCL&cosd=2025-06-01")
+        if not raw:
+            return None, "缺資料"
+        return self.parse_fred_walcl_csv(raw)
+
+    def _get_live_macro(self) -> Tuple[Dict[str, Optional[float]], Dict[str, str], Optional[str], str]:
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self._live_cache and self._live_cache[0] == today_utc:
-            return self._live_cache[1], self._live_cache[2], self._live_cache[3]
-        effr_val, effr_date, effr_src = self._fetch_official_effr()
+            return self._live_cache[1], self._live_cache[2], self._live_cache[3], self._live_cache[4]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            f_effr = pool.submit(self._fetch_official_effr)
+            f_vix = pool.submit(self._fetch_yahoo_last_close, "%5EVIX")
+            f_10y = pool.submit(self._fetch_yahoo_last_close, "%5ETNX")
+            f_dxy = pool.submit(self._fetch_yahoo_last_close, "DX-Y.NYB")
+            f_cpi = pool.submit(self._fetch_fred_cpi_yoy)
+            f_unrate = pool.submit(self._fetch_fred_latest, "UNRATE", "2025-01-01")
+            f_t10y2y = pool.submit(self._fetch_fred_latest, "T10Y2Y", "2026-01-01")
+            f_hy = pool.submit(self._fetch_fred_latest, "BAMLH0A0HYM2", "2026-01-01")
+            f_walcl = pool.submit(self._fetch_fred_walcl)
+
+            effr_val, effr_date, effr_src = f_effr.result()
+            vix_val = f_vix.result()
+            us10y_val = f_10y.result()
+            dxy_val = f_dxy.result()
+            cpi_val = f_cpi.result()
+            unrate_val = f_unrate.result()
+            t10y2y_val = f_t10y2y.result()
+            hy_val = f_hy.result()
+            walcl_tril, walcl_status = f_walcl.result()
+
         data: Dict[str, Optional[float]] = {
-            "vix": self._fetch_yahoo_last_close("%5EVIX"),
-            "us10y_yield_pct": self._fetch_yahoo_last_close("%5ETNX"),
-            "dxy_index": self._fetch_yahoo_last_close("DX-Y.NYB"),
+            "vix": vix_val,
+            "cpi_yoy_pct": cpi_val,
             "fed_funds_rate_pct": effr_val,
+            "unemployment_rate_pct": unrate_val,
+            "us10y_yield_pct": us10y_val,
+            "yield_spread_10y2y_pct": t10y2y_val,
+            "hy_credit_spread_pct": hy_val,
+            "dxy_index": dxy_val,
+            "fed_balance_sheet_trillion": walcl_tril,
         }
         src_map: Dict[str, str] = {
-            "vix": "yahoo" if data["vix"] is not None else "missing",
-            "us10y_yield_pct": "yahoo" if data["us10y_yield_pct"] is not None else "missing",
-            "dxy_index": "yahoo" if data["dxy_index"] is not None else "missing",
+            "vix": "yahoo" if vix_val is not None else "missing",
+            "cpi_yoy_pct": "fred" if cpi_val is not None else "missing",
             "fed_funds_rate_pct": effr_src,
+            "unemployment_rate_pct": "fred" if unrate_val is not None else "missing",
+            "us10y_yield_pct": "yahoo" if us10y_val is not None else "missing",
+            "yield_spread_10y2y_pct": "fred" if t10y2y_val is not None else "missing",
+            "hy_credit_spread_pct": "fred" if hy_val is not None else "missing",
+            "dxy_index": "yahoo" if dxy_val is not None else "missing",
+            "fed_balance_sheet_trillion": "fred" if walcl_tril is not None else "missing",
         }
-        self._live_cache = (today_utc, data, src_map, effr_date)
-        return data, src_map, effr_date
+        self._live_cache = (today_utc, data, src_map, effr_date, walcl_status)
+        return data, src_map, effr_date, walcl_status
 
     def get_snapshot(self, data_mode: str = "demo") -> MacroSnapshot:
         sources: Dict[str, str] = {}
         fed_eff_date: Optional[str] = None
-        vals: Dict[str, Optional[float]] = {
-            "vix": None,
-            "us10y_yield_pct": None,
-            "dxy_index": None,
-            "fed_funds_rate_pct": None,
-        }
+        walcl_status = "示範基準"
+        keys = list(DEMO_MACRO_BENCHMARKS.keys())
+        vals: Dict[str, Optional[float]] = {k: None for k in keys}
 
         if data_mode == "custom":
-            for k in vals:
+            for k in keys:
                 if k in self.custom_overrides and self.custom_overrides[k] is not None:
                     vals[k] = float(self.custom_overrides[k])  # type: ignore[arg-type]
                     sources[k] = "custom"
                 else:
                     vals[k] = DEMO_MACRO_BENCHMARKS[k]
                     sources[k] = "demo"
+            walcl_status = "自訂基準" if "fed_balance_sheet_trillion" in self.custom_overrides else "示範基準"
         elif data_mode == "live":
-            live_d, live_src, fed_eff_date = self._get_live_macro()
-            for k in vals:
+            live_d, live_src, fed_eff_date, walcl_status = self._get_live_macro()
+            for k in keys:
                 if k in self.custom_overrides and self.custom_overrides[k] is not None:
                     vals[k] = float(self.custom_overrides[k])  # type: ignore[arg-type]
                     sources[k] = "custom"
                 elif live_d.get(k) is not None:
                     vals[k] = live_d[k]
-                    sources[k] = live_src.get(k, "yahoo")
+                    sources[k] = live_src.get(k, "fred")
                 else:
                     vals[k] = None
                     sources[k] = "missing"
         else:
-            for k in vals:
+            for k in keys:
                 vals[k] = DEMO_MACRO_BENCHMARKS[k]
                 sources[k] = "demo"
 
         fed_r = vals["fed_funds_rate_pct"]
-        # 依 IBKR Pro Tier 1 參考公式：Benchmark + 1.50%（僅在基準利率有值時換算）
         ibkr_apr = round(fed_r + 1.50, 2) if fed_r is not None else None
         sources["ibkr_usd_margin_apr_est"] = "assumption" if ibkr_apr is not None else "missing"
 
         vix = vals["vix"]
         us10y = vals["us10y_yield_pct"]
         dxy = vals["dxy_index"]
+        cpi = vals["cpi_yoy_pct"]
+        unrate = vals["unemployment_rate_pct"]
+        t10y2y = vals["yield_spread_10y2y_pct"]
+        hy = vals["hy_credit_spread_pct"]
+        walcl = vals["fed_balance_sheet_trillion"]
 
-        if vix is not None and vix >= 30.0:
-            regime = "高波動避險狀態 (VIX >= 30)"
+        if (vix is not None and vix >= 30.0) or (hy is not None and hy >= 5.0):
+            regime = "高波動／信用緊縮警戒"
         elif vix is not None and vix >= 20.0:
             regime = "波動升溫警戒狀態 (VIX 20~30)"
+        elif t10y2y is not None and t10y2y < 0.0:
+            regime = "殖利率曲線倒掛警戒"
         elif us10y is not None and us10y >= 4.0:
-            regime = "高利率緊縮基準環境 (US10Y >= 4%)"
+            regime = "高利率基準環境 (US10Y >= 4%)"
         elif vix is not None:
             regime = "常態低波動環境 (VIX < 20)"
         else:
             regime = "部分總經指標缺資料"
 
         notes: List[str] = []
-        if us10y is not None:
-            if us10y >= 4.0:
-                notes.append(
-                    f"【利率 → 估值與融資成本】美國 10 年債殖利率為 {us10y:.2f}%（偏高區間），"
-                    f"高 Beta 成長股對折現率變動較敏感"
-                    + (f"；依基準利率估算 IBKR 美元融資年利率約 {ibkr_apr:.2f}%（BM+1.5%），負美元借款利息拖累顯著。" if ibkr_apr is not None else "。")
-                )
-            else:
-                notes.append(
-                    f"【利率 → 估值與融資成本】美國 10 年債殖利率為 {us10y:.2f}%，折現率壓力相對溫和"
-                    + (f"；估算 IBKR 美元融資年利率約 {ibkr_apr:.2f}%。" if ibkr_apr is not None else "。")
-                )
-
-        if vix is not None:
-            implied_daily_pct = vix / 15.8745  # sqrt(252)
+        if cpi is not None or us10y is not None:
+            cpi_part = f"CPI 年增率 {cpi:.2f}%、" if cpi is not None else ""
+            y10_part = f"10 年美債殖利率 {us10y:.2f}%" if us10y is not None else ""
+            apr_part = f"，估算 IBKR 美元融資利率約 {ibkr_apr:.2f}%（EFFR+1.50%）" if ibkr_apr is not None else ""
             notes.append(
-                f"【波動率 → 跳空與保證金】VIX 為 {vix:.1f}（對應大盤隱含日波動約 ±{implied_daily_pct:.2f}%）；"
-                f"若遇 CPI／財報或 VIX 突破 30，隔夜跳空常達平時 14 日 ATR 的 3~5 倍且券商可能調高維持保證金。"
+                f"【① 通膨與貨幣政策】{cpi_part}{y10_part}{apr_part}；利率位於高位時壓抑高 Beta 成長股估值並拉高負美元借款成本。"
             )
-
+        if unrate is not None:
+            notes.append(
+                f"【② 經濟成長與就業】美國官方失業率為 {unrate:.1f}%；若非農就業轉弱或失業率快速攀升，市場定價易由通膨轉向景氣衰退、下修企業獲利預期。"
+            )
+        if t10y2y is not None or hy is not None:
+            curve_txt = f"10Y-2Y 利差 {t10y2y:+.2f}%（{'倒掛' if t10y2y < 0 else '正斜率'}）" if t10y2y is not None else ""
+            hy_txt = f"高收益債信用利差 {hy:.2f}%" if hy is not None else ""
+            sep = "、" if curve_txt and hy_txt else ""
+            notes.append(
+                f"【③ 債市與信用風險】{curve_txt}{sep}{hy_txt}；信用利差擴大代表企業違約風險定價升高、資金撤離風險資產。"
+            )
         if dxy is not None:
             notes.append(
-                f"【匯率 → 跨幣別抵押品】美元指數 DXY 為 {dxy:.1f}；強美元環境下，以台幣／日圓等非美現金抵押買進美股，"
-                f"除承擔美元借款利息外，亦承受非美貨幣貶值造成之有效抵押價值縮水。"
+                f"【④ 匯率與跨國資金流】美元指數 DXY 為 {dxy:.1f}；強美元收緊全球美元流動性，並使非美抵押現金（TWD／JPY）折合美元縮水。"
+            )
+        if walcl is not None:
+            notes.append(
+                f"【⑤ 市場總流動性】聯準會資產負債表規模 ${walcl:.2f} 兆美元（{walcl_status}）；流動性收縮期間高槓桿、高 Beta 標的波動放大。"
             )
 
         return MacroSnapshot(
             vix=vix,
-            us10y_yield_pct=us10y,
-            dxy_index=dxy,
+            cpi_yoy_pct=cpi,
             fed_funds_rate_pct=fed_r,
             fed_effective_date=fed_eff_date,
             ibkr_usd_margin_apr_est=ibkr_apr,
+            unemployment_rate_pct=unrate,
+            us10y_yield_pct=us10y,
+            yield_spread_10y2y_pct=t10y2y,
+            hy_credit_spread_pct=hy,
+            dxy_index=dxy,
+            fed_balance_sheet_trillion=walcl,
+            fed_qt_qe_status=walcl_status,
             data_sources=sources,
             regime_label=regime,
             transmission_notes=notes,

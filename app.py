@@ -653,7 +653,7 @@ tab_ai, tab_gate, tab_grid, tab_stress, tab_fx = st.tabs(
         "🤖 AI 風控助理對話 & 審批",
         "🚦 下單前風控守門員 (What-If)",
         "🕸️ 美股動態網格 + 破網停損",
-        "🌐 總經事件壓力測試 & 減倉試算",
+        "🌐 總經・事件日曆 & 壓力測試",
         "💱 外匯保證金 & 跨幣別水位",
     ]
 )
@@ -1106,13 +1106,13 @@ with tab_grid:
 
 
 # ======================================================================
-# Tab 4: 總經與股市價格傳導脈絡 ＋ 歷史經濟事件壓力測試與減倉試算
+# Tab 4: 五大總經支柱 ＋ 未來財報／會議日曆 ＋ 歷史經濟事件壓力測試
 # ======================================================================
 with tab_stress:
     macro_provider: MacroContextProvider = st.session_state.macro_provider
     macro_snap = macro_provider.get_snapshot(market_data.data_mode)
 
-    st.markdown("#### 🌐 總經環境基準與經濟面傳導脈絡（利率 · 波動率 · 匯率 ➔ IBKR 保證金）")
+    st.markdown("#### 🌐 五大總經支柱即時看板（通膨利率 · 就業成長 · 債市信用 · 美元匯率 · 聯準會流動性）")
     mc1, mc2, mc3, mc4 = st.columns(4)
     mc1.metric(
         "CBOE VIX 恐慌指數",
@@ -1141,18 +1141,136 @@ with tab_stress:
         apr_sub,
     )
 
-    with st.expander("📖 查看總經變數 → 股價／匯率／保證金傳導說明（並可自訂總經基準假設）", expanded=False):
+    mc5, mc6, mc7, mc8 = st.columns(4)
+    mc5.metric(
+        "① 美國 CPI 通膨年增率",
+        f"{macro_snap.cpi_yoy_pct:.2f}%" if macro_snap.cpi_yoy_pct is not None else "缺資料",
+        f"來源：{source_label(macro_snap.data_sources.get('cpi_yoy_pct', 'missing'))}",
+    )
+    mc6.metric(
+        "② 美國失業率 (UNRATE)",
+        f"{macro_snap.unemployment_rate_pct:.1f}%" if macro_snap.unemployment_rate_pct is not None else "缺資料",
+        f"來源：{source_label(macro_snap.data_sources.get('unemployment_rate_pct', 'missing'))}",
+    )
+    spread_val = (
+        f"{macro_snap.yield_spread_10y2y_pct:+.2f}% / {macro_snap.hy_credit_spread_pct:.2f}%"
+        if (macro_snap.yield_spread_10y2y_pct is not None and macro_snap.hy_credit_spread_pct is not None)
+        else (f"{macro_snap.yield_spread_10y2y_pct:+.2f}%" if macro_snap.yield_spread_10y2y_pct is not None else "缺資料")
+    )
+    mc7.metric(
+        "③ 10Y-2Y 利差 / HY 信用利差",
+        spread_val,
+        f"來源：{source_label(macro_snap.data_sources.get('yield_spread_10y2y_pct', 'missing'))}",
+    )
+    mc8.metric(
+        "⑤ Fed 資產負債表 (WALCL)",
+        f"${macro_snap.fed_balance_sheet_trillion:.2f}T" if macro_snap.fed_balance_sheet_trillion is not None else "缺資料",
+        f"{macro_snap.fed_qt_qe_status} ({source_label(macro_snap.data_sources.get('fed_balance_sheet_trillion', 'missing'))})",
+    )
+
+    with st.expander("📖 查看五大總經支柱傳導說明（並可自訂總經基準假設）", expanded=False):
         for m_note in macro_snap.transmission_notes:
             st.markdown(f"- {m_note}")
-        st.caption("✏️ 若需測試不同利率或波動環境，可直接調整下方總經基準並套用：")
+        st.caption("✏️ 若需測試不同通膨、利率、信用利差或流動性環境，可直接調整下方總經基準並套用：")
         me1, me2, me3, me4 = st.columns(4)
         in_vix = me1.number_input("自訂 VIX", min_value=5.0, max_value=100.0, value=float(macro_snap.vix or 18.5), step=1.0)
         in_10y = me2.number_input("自訂 US10Y (%)", min_value=0.0, max_value=12.0, value=float(macro_snap.us10y_yield_pct or 4.25), step=0.25)
         in_dxy = me3.number_input("自訂 DXY", min_value=70.0, max_value=140.0, value=float(macro_snap.dxy_index or 105.2), step=1.0)
-        in_fed = me4.number_input("自訂 Fed 基準利率 (%)", min_value=0.0, max_value=12.0, value=float(macro_snap.fed_funds_rate_pct or 4.50), step=0.25)
+        in_fed = me4.number_input("自訂 EFFR (%)", min_value=0.0, max_value=12.0, value=float(macro_snap.fed_funds_rate_pct or 3.89), step=0.25)
+        me5, me6, me7, me8 = st.columns(4)
+        in_cpi = me5.number_input("自訂 CPI 年增率 (%)", min_value=-2.0, max_value=15.0, value=float(macro_snap.cpi_yoy_pct or 2.75), step=0.1)
+        in_unemp = me6.number_input("自訂失業率 (%)", min_value=1.0, max_value=15.0, value=float(macro_snap.unemployment_rate_pct or 4.0), step=0.1)
+        in_t10y2y = me7.number_input("自訂 10Y-2Y 利差 (%)", min_value=-3.0, max_value=4.0, value=float(macro_snap.yield_spread_10y2y_pct if macro_snap.yield_spread_10y2y_pct is not None else 0.22), step=0.1)
+        in_hy = me8.number_input("自訂 HY 信用利差 (%)", min_value=1.0, max_value=15.0, value=float(macro_snap.hy_credit_spread_pct or 3.55), step=0.25)
         if st.button("💾 套用自訂總經基準", key="save_macro_btn"):
-            macro_provider.set_custom_macro(vix=in_vix, us10y_yield_pct=in_10y, dxy_index=in_dxy, fed_funds_rate_pct=in_fed)
-            st.toast("已更新總經基準假設", icon="🌐")
+            macro_provider.set_custom_macro(
+                vix=in_vix,
+                us10y_yield_pct=in_10y,
+                dxy_index=in_dxy,
+                fed_funds_rate_pct=in_fed,
+                cpi_yoy_pct=in_cpi,
+                unemployment_rate_pct=in_unemp,
+                yield_spread_10y2y_pct=in_t10y2y,
+                hy_credit_spread_pct=in_hy,
+                fed_balance_sheet_trillion=macro_snap.fed_balance_sheet_trillion,
+            )
+            st.toast("已更新五大總經基準假設", icon="🌐")
+            st.rerun()
+
+    # ------------------------------------------------------------------
+    # 未來財報與總經重大會議事件日曆（事件跳空風險預警）
+    # ------------------------------------------------------------------
+    st.markdown("#### 📅 未來公司財報與總經重大會議日曆（事件跳空風險預警）")
+    held_syms_list = [p.symbol for p in positions]
+    cal_c1, cal_c2 = st.columns([1.2, 2.8])
+    cal_days = cal_c1.slider("檢視未來天數", min_value=14, max_value=120, value=90, step=7, key="cal_days_slider")
+    cal_filter = cal_c2.radio(
+        "篩選事件類型",
+        options=["all", "macro", "earnings", "held"],
+        horizontal=True,
+        format_func=lambda x: {
+            "all": "全部事件",
+            "macro": "🏛️ 僅看總經會議／數據",
+            "earnings": "📊 僅看公司財報",
+            "held": "⭐ 僅看目前持倉財報",
+        }[x],
+    )
+    upcoming_evs = macro_provider.get_upcoming_events(held_symbols=held_syms_list, days_ahead=cal_days)
+    if cal_filter == "macro":
+        filtered_evs = [e for e in upcoming_evs if e.category != "公司財報"]
+    elif cal_filter == "earnings":
+        filtered_evs = [e for e in upcoming_evs if e.category == "公司財報"]
+    elif cal_filter == "held":
+        filtered_evs = [e for e in upcoming_evs if e.is_held_position]
+    else:
+        filtered_evs = upcoming_evs
+
+    imminent_evs = [e for e in upcoming_evs if e.days_until is not None and e.days_until <= 14]
+    if imminent_evs:
+        imm_txt = " ｜ ".join(
+            f"**D-{e.days_until} ({e.event_date})** {e.title}" + (" ⭐持倉" if e.is_held_position else "")
+            for e in imminent_evs[:4]
+        )
+        st.warning(f"⏰ **未來 14 天內高波動事件預警**：{imm_txt}")
+
+    if filtered_evs:
+        render_fin_table(
+            [
+                {
+                    "倒數": f"D-{e.days_until}" if e.days_until is not None else "-",
+                    "日期": e.event_date,
+                    "類型": e.category,
+                    "事件名稱": f"⭐ {e.title}" if e.is_held_position else e.title,
+                    "關聯標的": f"{e.symbol} (目前持倉)" if e.is_held_position else (e.symbol or "總經全市場"),
+                    "預期跳空": f"{e.expected_gap_atr_mult:.1f}x ATR",
+                    "對帳戶與價格之風險傳導": e.impact_note,
+                    "來源": source_label(e.source),
+                }
+                for e in filtered_evs
+            ]
+        )
+    else:
+        st.info("所選範圍內無符合條件之即將發生事件。")
+
+    with st.expander("➕ 新增自訂公司財報或總經會議日期", expanded=False):
+        ae1, ae2, ae3, ae4 = st.columns([1.2, 1.8, 1.0, 1.0])
+        new_ev_date = ae1.date_input("事件日期", value=datetime.now(timezone.utc).date(), key="new_ev_date")
+        new_ev_title = ae2.text_input("事件名稱", value="MSFT 季度財報公布（盤後）", key="new_ev_title")
+        new_ev_cat = ae3.selectbox("分類", options=["公司財報", "FOMC 利率決議", "CPI 通膨數據", "非農就業 NFP", "央行會議", "自訂事件"], key="new_ev_cat")
+        new_ev_sym = ae4.text_input("標的代號（選填）", value="MSFT", key="new_ev_sym")
+        ae5, ae6 = st.columns([1.0, 3.0])
+        new_ev_gap = ae5.number_input("預期跳空 (x ATR)", min_value=1.0, max_value=10.0, value=4.0, step=0.5, key="new_ev_gap")
+        new_ev_note = ae6.text_input("風險傳導備註", value="盤後財報指引變動可能導致隔夜跳空穿價。", key="new_ev_note")
+        if st.button("📅 加入事件日曆", key="add_cal_ev_btn"):
+            macro_provider.add_custom_calendar_event(
+                event_date=new_ev_date.isoformat(),
+                title=new_ev_title,
+                category=new_ev_cat,
+                symbol=new_ev_sym if new_ev_cat == "公司財報" or new_ev_sym.strip() else None,
+                expected_gap_atr_mult=new_ev_gap,
+                impact_note=new_ev_note,
+            )
+            st.toast(f"已將「{new_ev_title}」加入事件日曆", icon="📅")
             st.rerun()
 
     st.markdown("#### 🌪️ 真實歷史經濟事件壓力測試（官方保證金雙公式校準＋缺 Beta 區間估算）")

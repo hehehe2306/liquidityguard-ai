@@ -454,13 +454,13 @@ def test_macro_context_and_historical_event_copilot() -> None:
     broker = MockIBAdapter(md, "scenario_b_high_leverage")
     copilot = LiquidityGuardCopilot(provider="offline")
     resp = copilot.chat("請分析 2022 升息與 VIX 飆升對目前帳戶的傳導影響", broker, md, macro_provider=mp)
-    assert "總經與股市價格傳導分析" in resp.reply_markdown
+    assert "五大總經支柱與股市價格傳導分析" in resp.reply_markdown
     assert "2022" in resp.reply_markdown
     assert any(t["tool_name"] == "get_macro_market_context" for t in resp.tool_calls_made)
     for bad in ("切勿", "不能只看", "建議買", "建議賣"):
         assert bad not in resp.reply_markdown
 
-    # 解析紐約聯準會官方 JSON 與 FRED 官方 CSV
+    # 解析紐約聯準會官方 JSON 與 FRED 官方 CSV（EFFR / CPI YoY / WALCL QT）
     ny_r, ny_d = MacroContextProvider.parse_nyfed_effr_json(
         '{"refRates":[{"effectiveDate":"2026-12-07","type":"EFFR","percentRate":3.89}]}'
     )
@@ -469,3 +469,18 @@ def test_macro_context_and_historical_event_copilot() -> None:
         "observation_date,EFFR\n2026-12-05,3.88\n2026-12-06,.\n2026-12-07,3.89\n"
     )
     assert fr_r == 3.89 and fr_d == "2026-12-07"
+
+    cpi_rows = ["observation_date,CPIAUCSL"] + [f"2025-{m:02d}-01,{300.0 + m * 0.5}" for m in range(1, 13)] + ["2026-01-01,309.515"]
+    cpi_yoy, cpi_dt = MacroContextProvider.parse_fred_yoy_csv("\n".join(cpi_rows))
+    assert cpi_yoy == 3.0 and cpi_dt == "2026-01-01"
+
+    walcl_rows = ["observation_date,WALCL"] + [f"2026-09-{i:02d},{6800000 - i * 5000}" for i in range(1, 16)]
+    w_tril, w_status = MacroContextProvider.parse_fred_walcl_csv("\n".join(walcl_rows))
+    assert w_tril is not None and "縮表 QT" in w_status
+
+    # 未來事件日曆與持倉標記
+    mp.add_custom_calendar_event("2026-12-15", "MSFT 測試財報", category="公司財報", symbol="MSFT", expected_gap_atr_mult=4.0)
+    from datetime import date as _d
+    evs = mp.get_upcoming_events(held_symbols=["NVDA", "MSFT"], days_ahead=90, today=_d(2026, 12, 8))
+    assert any(e.symbol == "MSFT" and e.is_held_position and e.days_until == 7 for e in evs)
+    assert any(e.category == "FOMC 利率決議" for e in evs)
