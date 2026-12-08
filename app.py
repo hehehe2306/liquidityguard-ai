@@ -1200,18 +1200,16 @@ with tab_stress:
         ),
     ]
     cards_html = "".join(
-        f"""
-        <div class="kpi-card" style="padding:12px 14px;">
-            <div class="kpi-label" style="font-size:0.78rem; white-space:normal;">{html.escape(title)}</div>
-            <div class="kpi-val" style="font-size:1.35rem; margin:4px 0 3px;">{html.escape(val)}</div>
-            <div class="kpi-sub {d_cls}" style="font-size:0.76rem;">{html.escape(d_txt)}</div>
-            <div style="font-size:0.71rem; color:#94a3b8; margin-top:3px;">{html.escape(src_txt)}</div>
-        </div>
-        """
+        f"<div class='kpi-card' style='padding:12px 14px;'>"
+        f"<div class='kpi-label' style='font-size:0.78rem; white-space:normal;'>{html.escape(title)}</div>"
+        f"<div class='kpi-val' style='font-size:1.30rem; margin:4px 0 3px; white-space:nowrap;'>{html.escape(val)}</div>"
+        f"<div class='kpi-sub {d_cls}' style='font-size:0.76rem; white-space:normal;'>{html.escape(d_txt)}</div>"
+        f"<div style='font-size:0.71rem; color:#94a3b8; margin-top:3px; white-space:normal;'>{html.escape(src_txt)}</div>"
+        f"</div>"
         for title, val, d_txt, d_cls, src_txt in macro_cards
     )
     st.markdown(
-        f"<div style='display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px; margin-bottom:12px;'>{cards_html}</div>",
+        f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(215px, 1fr)); gap:10px; margin-bottom:12px;'>{cards_html}</div>",
         unsafe_allow_html=True,
     )
 
