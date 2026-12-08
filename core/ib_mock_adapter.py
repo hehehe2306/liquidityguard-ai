@@ -231,6 +231,37 @@ class MockIBAdapter(BrokerAdapter):
         self.order_history.append(record)
         return record
 
+    def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
+        sym = symbol.strip().upper()
+        existing = next((p for p in self.positions if p.symbol.upper() == sym), None)
+        if existing is None:
+            return {"status": "ERROR", "message": f"帳上查無 {sym} 持倉"}
+        if stop_price <= 0:
+            return {"status": "ERROR", "message": "停損價必須大於 0"}
+        if existing.quantity > 0 and existing.market_price > 0 and stop_price >= existing.market_price:
+            return {
+                "status": "ERROR",
+                "message": f"多頭部位 {sym} 之停損價 (${stop_price:,.2f}) 必須低於目前市價 (${existing.market_price:,.2f})",
+            }
+        if existing.quantity < 0 and existing.market_price > 0 and stop_price <= existing.market_price:
+            return {
+                "status": "ERROR",
+                "message": f"空頭部位 {sym} 之停損價 (${stop_price:,.2f}) 必須高於目前市價 (${existing.market_price:,.2f})",
+            }
+
+        reverse_side = "SELL" if existing.quantity > 0 else "BUY"
+        existing.stop_loss_price = round(float(stop_price), 4)
+        record: Dict[str, str | float] = {
+            "status": "SUBMITTED (Simulated STP)",
+            "symbol": sym,
+            "side": reverse_side,
+            "order_type": "STP",
+            "quantity": abs(existing.quantity),
+            "stop_price": existing.stop_loss_price,
+        }
+        self.order_history.append(record)
+        return record
+
 
 def compute_beta_leverage_and_coverage(
     positions: List[Position],

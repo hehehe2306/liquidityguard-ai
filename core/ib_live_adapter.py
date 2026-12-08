@@ -667,3 +667,47 @@ class LiveIBAdapter(BrokerAdapter):
             "to_currency": to_currency.upper(),
             "bought_amount": to_amount,
         }
+
+    def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
+        if not self.is_connected:
+            raise RuntimeError("IBKR 尚未連線，無法補掛停損單")
+        if is_real_trading_blocked(self._account_id, True):
+            raise PermissionError(
+                f"偵測到非 D 開頭之真實帳戶 ({self._account_id})，系統已強制鎖定補掛停損單功能以保護實盤資金。"
+            )
+        if stop_price <= 0:
+            raise ValueError("停損價必須大於 0")
+
+        sym = symbol.strip().upper()
+        cur_positions = self.get_positions()
+        pos = next((p for p in cur_positions if p.symbol.upper() == sym and abs(p.quantity) > 1e-6), None)
+        if pos is None:
+            raise ValueError(f"目前 TWS 帳戶查無 {sym} 持倉")
+        if pos.quantity > 0 and pos.market_price > 0 and stop_price >= pos.market_price:
+            raise ValueError(f"多頭部位 {sym} 之停損價 (${stop_price:,.2f}) 必須低於市價 (${pos.market_price:,.2f})")
+        if pos.quantity < 0 and pos.market_price > 0 and stop_price <= pos.market_price:
+            raise ValueError(f"空頭部位 {sym} 之停損價 (${stop_price:,.2f}) 必須高於市價 (${pos.market_price:,.2f})")
+
+        from ib_async import StopOrder  # type: ignore
+
+        reverse_action = "SELL" if pos.quantity > 0 else "BUY"
+        qty_abs = abs(pos.quantity)
+        stop_px = round(float(stop_price), 4)
+
+        async def _do_stop():
+            contract = self._build_contract(pos.symbol, pos.asset_class)
+            await self._ib.qualifyContractsAsync(contract)
+            stp = StopOrder(reverse_action, qty_abs, stop_px, tif="GTC")
+            trade = self._ib.placeOrder(contract, stp)
+            await asyncio.sleep(0.5)
+            return trade
+
+        trade = self._run_coro(_do_stop(), timeout=8.0)
+        return {
+            "status": trade.orderStatus.status or "SUBMITTED",
+            "symbol": sym,
+            "side": reverse_action,
+            "order_type": "STP",
+            "quantity": qty_abs,
+            "stop_price": stop_px,
+        }

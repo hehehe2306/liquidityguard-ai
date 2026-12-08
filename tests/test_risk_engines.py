@@ -81,6 +81,11 @@ class FakeLiveBroker(BrokerAdapter):
             raise PermissionError("Real account FX blocked")
         return {"status": "SUBMITTED", "from_currency": from_currency, "to_currency": to_currency, "bought_amount": to_amount}
 
+    def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
+        if is_real_trading_blocked(self.account_id, True):
+            raise PermissionError("Real account stop-loss blocked")
+        return {"status": "SUBMITTED", "symbol": symbol.upper(), "side": "SELL", "order_type": "STP", "quantity": 100.0, "stop_price": stop_price}
+
 
 # ======================================================================
 # 既有 6 項核心功能回歸測試（模擬模式）
@@ -484,3 +489,32 @@ def test_macro_context_and_historical_event_copilot() -> None:
     evs = mp.get_upcoming_events(held_symbols=["NVDA", "MSFT"], days_ahead=90, today=_d(2026, 12, 8))
     assert any(e.symbol == "MSFT" and e.is_held_position and e.days_until == 7 for e in evs)
     assert any(e.category == "FOMC 利率決議" for e in evs)
+
+
+# ======================================================================
+# 既有未設停損持倉補掛獨立停損單 (STP) 與真實帳戶鎖單測試
+# ======================================================================
+def test_attach_stop_loss_to_unprotected_positions_and_real_account_lock() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    before = broker_a.get_account_summary()
+    assert before.unprotected_positions_count == 1  # AAPL 未設停損
+
+    # 方向防呆：多頭停損價 >= 現價必須拒絕
+    bad = broker_a.attach_stop_loss("AAPL", 999.0)
+    assert bad["status"] == "ERROR"
+    assert broker_a.get_account_summary().unprotected_positions_count == 1
+
+    # 正常補掛 AAPL 保護性停損單 -> 未設停損數歸零
+    ok = broker_a.attach_stop_loss("AAPL", 220.0)
+    assert "SUBMITTED" in str(ok["status"])
+    assert ok["order_type"] == "STP"
+    assert ok["side"] == "SELL"
+    assert broker_a.get_account_summary().unprotected_positions_count == 0
+
+    # 真實帳戶 (U1234567) 必須鎖定補掛停損單
+    ccy = [CurrencyBalance(currency="USD", cash_balance=50_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    real_sum = compute_account_summary_from_holdings("U1234567", "Real", True, [], ccy)
+    fb_real = FakeLiveBroker("U1234567", real_sum, [], ccy)
+    with pytest.raises(PermissionError):
+        fb_real.attach_stop_loss("AAPL", 220.0)

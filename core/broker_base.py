@@ -62,3 +62,7 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def execute_fx_conversion(self, from_currency: str, to_currency: str, to_amount: float) -> Dict[str, str | float]:
         """執行跨幣別換匯平帳（例如賣出 TWD/JPY 補平負 USD 融資餘額）"""
+
+    @abstractmethod
+    def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
+        """針對既有未設停損之持倉補掛獨立保護性停損單 (STP)；真實帳戶依實盤安全鎖保護。"""

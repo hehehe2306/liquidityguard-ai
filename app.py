@@ -641,6 +641,87 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
                     for p in positions
                 ]
             )
+            unprotected_list = [p for p in positions if p.stop_loss_price is None and p.market_price > 0]
+            if unprotected_list:
+                st.markdown("##### 🛡️ 既有未設停損持倉 — 補掛保護性停損單 (STP)")
+                up_sym = st.selectbox(
+                    "選擇欲補掛停損單之持倉",
+                    options=[p.symbol for p in unprotected_list],
+                    format_func=lambda s: next(
+                        f"{p.symbol}（{'多頭' if p.quantity > 0 else '空頭'} {abs(p.quantity):g} 股 · 現價 ${p.market_price:,.2f}）"
+                        for p in unprotected_list
+                        if p.symbol == s
+                    ),
+                    key="attach_stp_sym_sel",
+                )
+                sel_p = next(p for p in unprotected_list if p.symbol == up_sym)
+                is_long = sel_p.quantity > 0
+                if sel_p.atr_14 is not None and sel_p.atr_14 > 0:
+                    rec_stp = round(
+                        max(0.01, sel_p.market_price - 2.0 * sel_p.atr_14)
+                        if is_long
+                        else (sel_p.market_price + 2.0 * sel_p.atr_14),
+                        2,
+                    )
+                    stp_basis = f"預設為現價 {'-' if is_long else '+'} 2×ATR(14)（ATR=${sel_p.atr_14:,.2f}）"
+                else:
+                    rec_stp = round(max(0.01, sel_p.market_price * (0.95 if is_long else 1.05)), 2)
+                    stp_basis = "缺 ATR(14) 資料，預設帶入 ±5% 參考價，請自行核對"
+
+                sp_c1, sp_c2, sp_c3 = st.columns([1.3, 1.7, 1.2])
+                new_stp_px = sp_c1.number_input(
+                    f"{sel_p.symbol} 停損觸發價 ($)",
+                    min_value=0.01,
+                    value=float(rec_stp),
+                    step=0.5 if sel_p.market_price >= 10 else 0.05,
+                    key=f"stp_px_{sel_p.symbol}_{summary.account_id}",
+                )
+                est_stop_loss_usd = (
+                    max(0.0, (sel_p.market_price - new_stp_px) * sel_p.quantity)
+                    if is_long
+                    else max(0.0, (new_stp_px - sel_p.market_price) * abs(sel_p.quantity))
+                )
+                est_stop_loss_pct = (
+                    (est_stop_loss_usd / summary.net_liquidation) * 100.0
+                    if summary.net_liquidation > 0
+                    else 0.0
+                )
+                dir_ok = (new_stp_px < sel_p.market_price) if is_long else (new_stp_px > sel_p.market_price)
+                sp_c2.caption(
+                    f"{stp_basis}\n\n"
+                    f"若觸發 `${new_stp_px:,.2f}` 停損，預估折損 **`-${est_stop_loss_usd:,.0f}`**（佔帳戶淨值 **`{est_stop_loss_pct:.2f}%`**）"
+                )
+                if not dir_ok:
+                    sp_c2.error(
+                        f"停損價須{'低於' if is_long else '高於'}目前市價 (${sel_p.market_price:,.2f})。"
+                    )
+
+                with sp_c3:
+                    if summary.real_trading_blocked:
+                        st.button("🔒 真實帳戶鎖單", key="stp_real_locked_btn", disabled=True, width="stretch")
+                    else:
+                        ack_stp = st.checkbox(
+                            f"確認補掛 {sel_p.symbol} {'SELL' if is_long else 'BUY'} STP",
+                            key=f"ack_stp_{sel_p.symbol}",
+                        )
+                        if st.button(
+                            "🛡️ 確認補掛停損單 (STP)",
+                            key="exec_attach_stp_btn",
+                            type="primary",
+                            disabled=(not ack_stp or not dir_ok),
+                            width="stretch",
+                        ):
+                            try:
+                                stp_res = broker.attach_stop_loss(sel_p.symbol, float(new_stp_px))
+                                if str(stp_res.get("status", "")).startswith("ERROR"):
+                                    st.error(str(stp_res.get("message", "補掛失敗")))
+                                else:
+                                    st.success(
+                                        f"已補掛停損單：{stp_res['side']} {stp_res['quantity']:g} {stp_res['symbol']} STP @ ${float(stp_res['stop_price']):,.2f}"
+                                    )
+                                    st.rerun()
+                            except Exception as exc:
+                                st.error(f"補掛停損單失敗：{exc}")
         else:
             st.info("目前帳上無持倉部位。")
 
