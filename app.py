@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.09.v3"
+APP_SCHEMA_VERSION = "2026.12.09.v4"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -757,7 +757,12 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
                                     )
                                     st.rerun()
                             except Exception as exc:
-                                st.error(f"補掛停損單失敗：{exc}")
+                                err_detail = (
+                                    f"{type(exc).__name__}: {exc}"
+                                    if str(exc).strip()
+                                    else f"{type(exc).__name__}（TWS 回應逾時，請確認 TWS API 設定未勾選 Read-Only API 且無彈窗阻擋）"
+                                )
+                                st.error(f"補掛停損單失敗：{err_detail}")
         else:
             st.info("目前帳上無持倉部位。")
 
@@ -804,7 +809,12 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
                                 st.success(f"已撤銷掛單 #{sel_cancel_id} ({c_res.get('symbol', '')})")
                                 st.rerun()
                         except Exception as exc:
-                            st.error(f"撤單失敗：{exc}")
+                            err_detail = (
+                                f"{type(exc).__name__}: {exc}"
+                                if str(exc).strip()
+                                else f"{type(exc).__name__}（TWS 回應逾時，請確認 TWS API 設定未勾選 Read-Only API）"
+                            )
+                            st.error(f"撤單失敗：{err_detail}")
 
 
 # ----------------------------------------------------------------------
@@ -1216,7 +1226,7 @@ with tab_grid:
         if g_res.levels:
             st.write("")
             gm1, gm2, gm3, gm4 = st.columns(4)
-            gm1.metric("單格間距 / 單格毛利", f"${g_res.grid_step_usd:,.2f} ({g_res.grid_step_pct:.1f}%)", f"每格約賺 ${g_res.est_profit_per_grid_usd:,.1f}")
+            gm1.metric("單格間距", f"${g_res.grid_step_usd:,.2f}", f"間距 {g_res.grid_step_pct:.1f}% · 每格 ${g_res.est_profit_per_grid_usd:,.0f}")
             gm2.metric("滿倉最大累積本金", f"${g_res.total_capital_required_usd:,.0f}", f"累積買入 {g_res.total_max_shares:,.0f} 股")
             gm3.metric(
                 "破網停損點超額流動性",
@@ -1257,12 +1267,17 @@ with tab_grid:
                 annotation_position="bottom right",
             )
             fig_grid.update_layout(
-                title="股價逐格跌穿至破網停損價之【超額流動性 vs. 維持保證金】壓力曲線",
-                height=340,
-                margin=dict(l=20, r=20, t=45, b=20),
+                title=dict(
+                    text="股價逐格跌穿至破網停損價之【超額流動性 vs. 維持保證金】壓力曲線",
+                    y=0.96,
+                    x=0.01,
+                    xanchor="left",
+                ),
+                height=370,
+                margin=dict(l=20, r=20, t=74, b=20),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(15,23,42,0.5)",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
             )
             st.plotly_chart(fig_grid, width="stretch")
 

@@ -693,23 +693,52 @@ class LiveIBAdapter(BrokerAdapter):
         if pos.quantity < 0 and pos.market_price > 0 and stop_price <= pos.market_price:
             raise ValueError(f"空頭部位 {sym} 之停損價 (${stop_price:,.2f}) 必須高於市價 (${pos.market_price:,.2f})")
 
-        from ib_async import StopOrder  # type: ignore
+        from ib_async import Contract, StopOrder  # type: ignore
 
         reverse_action = "SELL" if pos.quantity > 0 else "BUY"
         qty_abs = abs(pos.quantity)
         stop_px = round(float(stop_price), 4)
 
         async def _do_stop():
-            contract = self._build_contract(pos.symbol, pos.asset_class)
-            await self._ib.qualifyContractsAsync(contract)
+            contract = None
+            for item in list(self._ib.portfolio()) + list(self._ib.positions()):
+                ib_c = getattr(item, "contract", None)
+                if ib_c is None:
+                    continue
+                c_sec = str(getattr(ib_c, "secType", "") or "")
+                c_sym = f"{ib_c.symbol}.{ib_c.currency}" if c_sec == "CASH" else str(getattr(ib_c, "symbol", "") or "")
+                if c_sym.upper() == sym and getattr(ib_c, "conId", 0):
+                    contract = Contract(
+                        conId=int(ib_c.conId),
+                        symbol=ib_c.symbol,
+                        secType=ib_c.secType,
+                        exchange=getattr(ib_c, "exchange", "") or "SMART",
+                        currency=getattr(ib_c, "currency", "") or "USD",
+                    )
+                    break
+            if contract is None:
+                contract = self._build_contract(pos.symbol, pos.asset_class)
+                await self._ib.qualifyContractsAsync(contract)
+
             stp = StopOrder(reverse_action, qty_abs, stop_px, tif="GTC")
             trade = self._ib.placeOrder(contract, stp)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.0)
             return trade
 
-        trade = self._run_coro(_do_stop(), timeout=8.0)
+        trade = self._run_coro(_do_stop(), timeout=15.0)
+        status_str = str(getattr(trade.orderStatus, "status", "") or "SUBMITTED")
+        err_msgs = [
+            f"[{getattr(lg, 'errorCode', 0)}] {getattr(lg, 'message', '')}".strip()
+            for lg in getattr(trade, "log", [])
+            if getattr(lg, "errorCode", 0) not in (0, 2104, 2106, 2158, 399, 2109)
+            and getattr(lg, "errorCode", 0) >= 100
+            and getattr(lg, "message", "")
+        ]
+        if status_str in ("Cancelled", "ApiCancelled", "Inactive") or err_msgs:
+            detail_msg = "；".join(err_msgs) if err_msgs else f"委託狀態為 {status_str}"
+            return {"status": "ERROR", "message": f"TWS 拒絕委託：{detail_msg}"}
         return {
-            "status": trade.orderStatus.status or "SUBMITTED",
+            "status": status_str,
             "order_id": int(getattr(trade.order, "orderId", 0) or 0),
             "symbol": sym,
             "side": reverse_action,
@@ -798,7 +827,7 @@ class LiveIBAdapter(BrokerAdapter):
             await asyncio.sleep(0.8)
             return found
 
-        tr_cancelled = self._run_coro(_do_cancel(), timeout=8.0)
+        tr_cancelled = self._run_coro(_do_cancel(), timeout=12.0)
         if tr_cancelled is None:
             return {"status": "ERROR", "message": f"TWS 目前查無未成交委託單 #{target_id}"}
         return {
