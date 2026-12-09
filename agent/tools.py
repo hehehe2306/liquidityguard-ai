@@ -271,8 +271,12 @@ class AgentToolExecutor:
 
         if name == "get_macro_market_context":
             snap = self.macro_provider.get_snapshot(self.market_data.data_mode)
-            held_syms = [p.symbol for p in self.broker.get_positions()]
-            upcoming = self.macro_provider.get_upcoming_events(held_symbols=held_syms, days_ahead=90)
+            held_syms = [p.symbol for p in self.broker.get_positions() if p.asset_class.value == "STK"]
+            upcoming = self.macro_provider.get_upcoming_events(
+                held_symbols=held_syms,
+                days_ahead=90,
+                data_mode=self.market_data.data_mode,
+            )
             return {
                 "macro_snapshot": snap.model_dump(),
                 "upcoming_events": [ev.model_dump() for ev in upcoming],

@@ -39,3 +39,18 @@
 | **買賣價差 (`spread_bps`)** | 即時報價 `(Ask - Bid) / 中間價` | 內建示範清單 | 使用者手動輸入 | `None`（不再依成交量分三級猜測）。 |
 | **單檔初始／維持保證金率** | 標示為 `假設值`（IBKR 無單檔公開查詢 API） | 標示為 `假設值` | 標示為 `自訂` | 帳戶總維持保證金直接採用 IBKR 官方 `MaintMarginReq`，壓力測試取「加法基準」與「比例基準」較大者，絕不反推竄改單檔比率。 |
 | **外幣匯率／折減率／利率** | 匯率取 IBKR `ExchangeRate`；折減率與利率不填預設值 | 內建示範清單（標示 `示範資料`） | 使用者手動輸入 | 缺匯率顯示「缺匯率」；未填折減率或利率顯示「未設定」。 |
+
+---
+
+## 4. 五大總經支柱與未來事件日曆資料來源
+
+| 項目 | 聯網模式 (`live`) 公開端點 | 示範模式 (`demo`) | 官方出處連結 |
+| :--- | :--- | :--- | :--- |
+| **聯邦有效基金利率 (`EFFR`) 與估算 IBKR 融資利率** | 紐約聯準會官方 Markets Data API (`last/2.json`，備援 FRED `EFFR`)；IBKR Tier-1 參考加碼 `+1.50%` | 標示 `示範資料` | https://markets.newyorkfed.org/api/rates/unsecured/effr/last/2.json |
+| **美國 CPI / 失業率 / 10Y-2Y 利差 / HY 信用利差 / Fed 資產負債表** | 聖路易聯準會 FRED 公開 CSV（`CPIAUCSL`、`UNRATE`、`T10Y2Y`、`BAMLH0A0HYM2`、`WALCL`） | 標示 `示範資料` | https://fred.stlouisfed.org/ |
+| **CBOE VIX / 美國 10 年公債殖利率 / 美元指數 DXY** | Yahoo Finance 公開圖表端點（`^VIX`、`^TNX`、`DX-Y.NYB`） | 標示 `示範資料` | https://finance.yahoo.com/ |
+| **FOMC 利率決議排程** | 依據聯準會官方 FOMC 年度會議排程人工核對維護（如 2026-12-09、2027-01-27） | 標示 `官方排程參考` | https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm |
+| **美國 CPI / 非農就業 (NFP) 排程** | 依據美國勞工統計局 (BLS) 官方發布時程維護（如 2026-12-10、2027-01-08、2027-01-13、2027-02-05、2027-02-11） | 標示 `官方排程參考` | https://www.bls.gov/schedule/news_release/cpi.htm ｜ https://www.bls.gov/schedule/news_release/empsit.htm |
+| **美國核心 PCE 排程** | 依據美國經濟分析局 (BEA) 官方發布時程維護（如 2026-12-23） | 標示 `官方排程參考` | https://www.bea.gov/news/schedule |
+| **日本央行 (BOJ) 利率決議排程** | 依據日本銀行官方貨幣政策會議排程維護（如 2026-12-18） | 標示 `官方排程參考` | https://www.boj.or.jp/en/mopo/mpmsche_minu/ |
+| **持倉個股季度財報日曆** | Nasdaq 公開財報日曆 API（`/api/analyst/{SYMBOL}/earnings-date`，同 UTC 日快取；未公告或 ETF 不虛構） | 內建 4 檔示範標的並明確標註「往年慣例預估・示範」 | https://www.nasdaq.com/market-activity/earnings |

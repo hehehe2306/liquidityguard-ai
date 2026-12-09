@@ -561,3 +561,58 @@ def test_open_orders_and_cancel_order_plus_real_account_lock() -> None:
     fb_real = FakeLiveBroker("U1234567", real_sum, [], ccy)
     with pytest.raises(PermissionError):
         fb_real.cancel_order(1001)
+
+
+# ======================================================================
+# 未來財報與總經日曆：官方日期核對、示範標註、Nasdaq 即時財報解析與隔離測試
+# ======================================================================
+def test_calendar_official_dates_and_live_nasdaq_earnings() -> None:
+    from datetime import date as _d
+    from core.macro_context import DEFAULT_MACRO_CALENDAR, DEMO_EARNINGS_CALENDAR, MacroContextProvider
+
+    # 1. 官方 FOMC 與 2027/02 BLS 日期正確性（已修正 2026-12-16 -> 2026-12-09）
+    macro_dates = {e.event_date: e.title for e in DEFAULT_MACRO_CALENDAR}
+    assert "2026-12-09" in macro_dates and "FOMC" in macro_dates["2026-12-09"]
+    assert "2026-12-16" not in macro_dates
+    assert "2027-02-05" in macro_dates and "NFP" in macro_dates["2027-02-05"]
+    assert "2027-02-11" in macro_dates and "CPI" in macro_dates["2027-02-11"]
+
+    # 2. 示範個股財報明確標註「往年慣例預估・示範」
+    assert all("往年慣例預估・示範" in e.title and e.source == "demo" for e in DEMO_EARNINGS_CALENDAR)
+
+    # 3. Nasdaq 公開財報 JSON 解析器測試（有公告日、未公告日、ETF None）
+    assert (
+        MacroContextProvider.parse_nasdaq_earnings_json(
+            '{"data": {"announcement": "Earnings announcement* for TSLA: Jan 27, 2027"}}'
+        )
+        == "2027-01-27"
+    )
+    assert (
+        MacroContextProvider.parse_nasdaq_earnings_json(
+            '{"data": {"announcement": "Earnings announcement* for PLTR: Feb 1, 2027"}}'
+        )
+        == "2027-02-01"
+    )
+    assert (
+        MacroContextProvider.parse_nasdaq_earnings_json(
+            '{"data": {"announcement": "Earnings announcement* for NVDA: "}}'
+        )
+        is None
+    )
+    assert MacroContextProvider.parse_nasdaq_earnings_json('{"data": null}') is None
+
+    # 4. 聯網模式 (live) 絕不混入 DEMO_EARNINGS_CALENDAR，僅顯示官方總經 + Nasdaq 回傳之持倉財報
+    mp = MacroContextProvider()
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    mp._earnings_cache["TSLA"] = (today_utc, "2027-01-27")
+    mp._earnings_cache["NVDA"] = (today_utc, None)  # 未公告，不得虛構
+    evs_live = mp.get_upcoming_events(
+        held_symbols=["TSLA", "NVDA"],
+        days_ahead=90,
+        today=_d(2026, 12, 9),
+        data_mode="live",
+    )
+    assert all(e.source != "demo" for e in evs_live)
+    assert any(e.symbol == "TSLA" and e.event_date == "2027-01-27" and e.source == "nasdaq" and e.is_held_position for e in evs_live)
+    assert not any(e.symbol == "NVDA" for e in evs_live)
+    assert any(e.event_date == "2026-12-09" and e.days_until == 0 and e.weekday_zh == "週三" for e in evs_live)

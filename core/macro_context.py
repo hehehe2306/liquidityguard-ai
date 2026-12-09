@@ -182,8 +182,16 @@ MACRO_DELTA_PERIOD_LABELS: Dict[str, str] = {
 }
 
 
-# 重大總經會議與經濟數據排程參考（FOMC / CPI / NFP / PCE）＋ 示範持倉標的財報排程
-DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
+# 重大總經會議與經濟數據官方排程（依據 federalreserve.gov / bls.gov / bea.gov / boj.or.jp 官方公告）
+DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
+    CalendarEvent(
+        event_date="2026-12-09",
+        title="聯準會 FOMC 利率決議與點陣圖公布（美東 14:00）",
+        category="FOMC 利率決議",
+        expected_gap_atr_mult=4.0,
+        impact_note="直接影響聯邦基準利率與 IBKR 美元融資成本，記者會期間股匯波動顯著放大（12/8–9 會議）。",
+        source="schedule_ref",
+    ),
     CalendarEvent(
         event_date="2026-12-10",
         title="美國 11 月 CPI 消費者物價指數公布 (BLS)",
@@ -193,19 +201,11 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
         source="schedule_ref",
     ),
     CalendarEvent(
-        event_date="2026-12-16",
-        title="聯準會 FOMC 利率決議與點陣圖公布",
-        category="FOMC 利率決議",
-        expected_gap_atr_mult=4.0,
-        impact_note="直接影響聯邦基準利率與 IBKR 美元融資成本，記者會期間股匯波動顯著放大。",
-        source="schedule_ref",
-    ),
-    CalendarEvent(
         event_date="2026-12-18",
         title="日本央行 (BOJ) 利率決議會議",
         category="央行會議",
         expected_gap_atr_mult=3.0,
-        impact_note="影響美日利差與日圓套利交易資金流向，關聯 USD.JPY 外匯部位與 JPY 抵押價值。",
+        impact_note="影響美日利差與日圓套利交易資金流向，關聯 USD.JPY 外匯部位與 JPY 抵押價值（12/17–18 會議）。",
         source="schedule_ref",
     ),
     CalendarEvent(
@@ -218,7 +218,7 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
     ),
     CalendarEvent(
         event_date="2027-01-08",
-        title="美國 12 月非農就業報告 (NFP) 與失業率",
+        title="美國 12 月非農就業報告 (NFP) 與失業率 (BLS)",
         category="非農就業 NFP",
         expected_gap_atr_mult=3.5,
         impact_note="就業大幅轉弱易觸發景氣衰退定價，企業獲利預期下修將壓抑大盤與高槓桿部位。",
@@ -234,15 +234,35 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
     ),
     CalendarEvent(
         event_date="2027-01-27",
-        title="聯準會 FOMC 利率決議（2027 首次會議）",
+        title="聯準會 FOMC 利率決議（2027 首次會議，美東 14:00）",
         category="FOMC 利率決議",
         expected_gap_atr_mult=3.8,
-        impact_note="決定年初基準利率與縮表 (QT) 節奏，牽動市場總流動性與融資利率。",
+        impact_note="決定年初基準利率與縮表 (QT) 節奏，牽動市場總流動性與融資利率（1/26–27 會議）。",
         source="schedule_ref",
     ),
     CalendarEvent(
+        event_date="2027-02-05",
+        title="美國 1 月非農就業報告 (NFP) 與失業率 (BLS)",
+        category="非農就業 NFP",
+        expected_gap_atr_mult=3.5,
+        impact_note="含年度基準修訂之就業報告，數據意外常牽動美債殖利率與大盤盤前波動。",
+        source="schedule_ref",
+    ),
+    CalendarEvent(
+        event_date="2027-02-11",
+        title="美國 1 月 CPI 消費者物價指數公布 (BLS)",
+        category="CPI 通膨數據",
+        expected_gap_atr_mult=3.5,
+        impact_note="年初 CPI 權重調整與季調更新，易對高估值成長股與長債造成跳空衝擊。",
+        source="schedule_ref",
+    ),
+]
+
+# 示範／離線模式專用之個股財報預估排程（明確標示「往年慣例預估・示範」；聯網模式改查 Nasdaq 公開日曆，不混入此清單）
+DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
+    CalendarEvent(
         event_date="2027-01-28",
-        title="TSLA 季度財報公布（盤後）",
+        title="TSLA 季度財報（往年慣例預估・示範）",
         category="公司財報",
         symbol="TSLA",
         expected_gap_atr_mult=4.5,
@@ -251,7 +271,7 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
     ),
     CalendarEvent(
         event_date="2027-01-29",
-        title="AAPL 季度財報公布（盤後）",
+        title="AAPL 季度財報（往年慣例預估・示範）",
         category="公司財報",
         symbol="AAPL",
         expected_gap_atr_mult=3.0,
@@ -260,7 +280,7 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
     ),
     CalendarEvent(
         event_date="2027-02-02",
-        title="PLTR 季度財報公布（盤後）",
+        title="PLTR 季度財報（往年慣例預估・示範）",
         category="公司財報",
         symbol="PLTR",
         expected_gap_atr_mult=5.0,
@@ -269,7 +289,7 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
     ),
     CalendarEvent(
         event_date="2027-02-24",
-        title="NVDA 季度財報公布（盤後）",
+        title="NVDA 季度財報（往年慣例預估・示範）",
         category="公司財報",
         symbol="NVDA",
         expected_gap_atr_mult=4.5,
@@ -277,6 +297,9 @@ DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = [
         source="demo",
     ),
 ]
+
+# 向後相容別名（demo 預設完整清單）
+DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = DEFAULT_MACRO_CALENDAR + DEMO_EARNINGS_CALENDAR
 
 
 class MacroContextProvider:
@@ -286,6 +309,8 @@ class MacroContextProvider:
         self._live_cache: Optional[
             tuple[str, Dict[str, Optional[float]], Dict[str, Optional[float]], Dict[str, str], Optional[str], str]
         ] = None
+        # 每日快取各標的 Nasdaq 公開財報日：{SYMBOL: (utc_day, iso_date_or_None)}
+        self._earnings_cache: Dict[str, Tuple[str, Optional[str]]] = {}
         self.custom_overrides: Dict[str, Optional[float]] = {}
         self.custom_calendar_events: List[CalendarEvent] = []
 
@@ -335,15 +360,109 @@ class MacroContextProvider:
             )
         )
 
+    @staticmethod
+    def parse_nasdaq_earnings_json(raw_text: str) -> Optional[str]:
+        """解析 Nasdaq 公開 API `/api/analyst/{SYM}/earnings-date` JSON，回傳 YYYY-MM-DD；未公布或 ETF 回傳 None。"""
+        try:
+            payload = json.loads(raw_text)
+        except Exception:
+            return None
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        ann = data.get("announcement")
+        if not isinstance(ann, str) or ":" not in ann:
+            return None
+        date_part = ann.rsplit(":", 1)[-1].strip()
+        if not date_part:
+            return None
+        for fmt in ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(date_part, fmt).date().isoformat()
+            except ValueError:
+                continue
+        return None
+
+    def _fetch_nasdaq_earnings_date(self, symbol: str) -> Optional[str]:
+        """依標的代號向 Nasdaq 公開端點抓取下次財報日期（同 UTC 日快取，失敗或未公布回傳 None，不虛構）。"""
+        sym = symbol.strip().upper()
+        if not sym or "." in sym or "/" in sym:
+            return None
+        utc_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cached = self._earnings_cache.get(sym)
+        if cached is not None and cached[0] == utc_day:
+            return cached[1]
+        url = f"https://api.nasdaq.com/api/analyst/{sym}/earnings-date"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://www.nasdaq.com",
+                "Referer": "https://www.nasdaq.com/",
+            },
+        )
+        iso_date: Optional[str] = None
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+            iso_date = self.parse_nasdaq_earnings_json(raw)
+        except Exception:
+            iso_date = None
+        self._earnings_cache[sym] = (utc_day, iso_date)
+        return iso_date
+
+    def fetch_live_earnings_events(self, symbols: List[str]) -> List[CalendarEvent]:
+        """於聯網模式並發查詢目前持倉個股之 Nasdaq 公開財報日（僅回傳確實有公告／預估日者）。"""
+        clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip() and "." not in s and "/" not in s})
+        if not clean_syms:
+            return []
+        results: Dict[str, Optional[str]] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(clean_syms))) as ex:
+            futs = {sym: ex.submit(self._fetch_nasdaq_earnings_date, sym) for sym in clean_syms}
+            for sym, fut in futs.items():
+                try:
+                    results[sym] = fut.result()
+                except Exception:
+                    results[sym] = None
+        events: List[CalendarEvent] = []
+        for sym in clean_syms:
+            ev_date = results.get(sym)
+            if not ev_date:
+                continue
+            events.append(
+                CalendarEvent(
+                    event_date=ev_date,
+                    title=f"{sym} 季度財報（Nasdaq 公開日曆）",
+                    category="公司財報",
+                    symbol=sym,
+                    expected_gap_atr_mult=4.0,
+                    impact_note=f"{sym} 財報公布前後隔夜波動常放大至 3~5x ATR（實際時點以公司官方 IR 公告為準）。",
+                    source="nasdaq",
+                )
+            )
+        return events
+
     def get_upcoming_events(
         self,
         held_symbols: Optional[List[str]] = None,
         days_ahead: int = 90,
         today: Optional[date] = None,
+        data_mode: str = "demo",
     ) -> List[CalendarEvent]:
         ref_day = today or datetime.now(timezone.utc).date()
-        held_set = {s.upper() for s in (held_symbols or [])}
-        all_events = list(DEFAULT_UPCOMING_CALENDAR) + list(self.custom_calendar_events)
+        held_list = list(held_symbols or [])
+        held_set = {s.upper() for s in held_list}
+
+        if data_mode == "live":
+            live_earnings = self.fetch_live_earnings_events(held_list)
+            all_events = list(DEFAULT_MACRO_CALENDAR) + live_earnings + list(self.custom_calendar_events)
+        else:
+            all_events = list(DEFAULT_MACRO_CALENDAR) + list(DEMO_EARNINGS_CALENDAR) + list(self.custom_calendar_events)
+
         upcoming: List[CalendarEvent] = []
         for ev in all_events:
             try:

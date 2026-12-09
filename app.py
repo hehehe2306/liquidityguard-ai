@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.09.v5"
+APP_SCHEMA_VERSION = "2026.12.09.v6"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -1428,7 +1428,7 @@ with tab_stress:
     # 未來財報與總經重大會議事件日曆（事件跳空風險預警）
     # ------------------------------------------------------------------
     st.markdown("#### 📅 未來公司財報與總經重大會議日曆（事件跳空風險預警）")
-    held_syms_list = [p.symbol for p in positions]
+    held_syms_list = [p.symbol for p in positions if p.asset_class.value == "STK"]
     cal_c1, cal_c2 = st.columns([1.2, 2.8])
     cal_days = cal_c1.slider("檢視未來天數", min_value=14, max_value=120, value=90, step=7, key="cal_days_slider")
     cal_filter = cal_c2.radio(
@@ -1442,7 +1442,11 @@ with tab_stress:
             "held": "⭐ 僅看目前持倉財報",
         }[x],
     )
-    upcoming_evs = macro_provider.get_upcoming_events(held_symbols=held_syms_list, days_ahead=cal_days)
+    upcoming_evs = macro_provider.get_upcoming_events(
+        held_symbols=held_syms_list,
+        days_ahead=cal_days,
+        data_mode=market_data.data_mode,
+    )
     if cal_filter == "macro":
         filtered_evs = [e for e in upcoming_evs if e.category != "公司財報"]
     elif cal_filter == "earnings":
@@ -1479,6 +1483,29 @@ with tab_stress:
         )
     else:
         st.info("所選範圍內無符合條件之即將發生事件。")
+
+    if market_data.data_mode == "live":
+        found_earn_syms = {
+            e.symbol.upper()
+            for e in upcoming_evs
+            if e.category == "公司財報" and e.symbol
+        }
+        unannounced_syms = [s for s in held_syms_list if s.upper() not in found_earn_syms]
+        if unannounced_syms:
+            st.caption(
+                f"📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
+                f"個股財報即時查詢 Nasdaq 公開 API。目前持倉中尚未有公告日或屬 ETF 者：`{', '.join(unannounced_syms)}`（不予虛構，可於下方手動新增）。"
+            )
+        else:
+            st.caption(
+                "📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
+                "個股財報已即時查詢 Nasdaq 公開 API。"
+            )
+    else:
+        st.caption(
+            "📘 **資料來源說明**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
+            "示範模式之個股財報為「往年慣例預估・示範」，切換至「本機聯網計算」將自動查詢持倉之 Nasdaq 即時財報日曆。"
+        )
 
     with st.expander("➕ 新增自訂公司財報或總經會議日期", expanded=False):
         ae1, ae2, ae3, ae4 = st.columns([1.2, 1.8, 1.0, 1.0])

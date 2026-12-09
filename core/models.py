@@ -14,6 +14,7 @@ SOURCE_LABELS: Dict[str, str] = {
     "yahoo": "Yahoo 計算",
     "nyfed": "紐約聯準會官方",
     "fred": "FRED 官方",
+    "nasdaq": "Nasdaq 即時財報日曆",
     "schedule_ref": "官方排程參考",
     "demo": "示範資料",
     "custom": "自訂",
