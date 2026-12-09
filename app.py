@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+import builtins
 from datetime import datetime, timezone
 import html
+import importlib
 import os
 import re
+import sys
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
+
+APP_SCHEMA_VERSION = "2026.12.09.v3"
+_SUBMODULES_IN_ORDER = (
+    "core.models",
+    "core.broker_base",
+    "core.market_data",
+    "core.macro_context",
+    "core.ib_mock_adapter",
+    "core.ib_live_adapter",
+    "core.risk_engine",
+    "core.grid_simulator",
+    "core.stress_tester",
+    "core.fx_manager",
+    "agent.prompts",
+    "agent.tools",
+    "agent.copilot",
+)
+if getattr(builtins, "_LG_SCHEMA_VER", None) != APP_SCHEMA_VERSION:
+    for _mod_name in _SUBMODULES_IN_ORDER:
+        if _mod_name in sys.modules:
+            try:
+                importlib.reload(sys.modules[_mod_name])
+            except Exception:
+                pass
+    setattr(builtins, "_LG_SCHEMA_VER", APP_SCHEMA_VERSION)
 
 from agent.copilot import (
     LiquidityGuardCopilot,
@@ -140,30 +168,66 @@ st.markdown(
 
 
 def render_fin_table(rows: List[Dict[str, Any]]) -> None:
-    """渲染深色金融報表（純原生 HTML，免除 Windows Smart App Control 對 pandas/pyarrow DLL 的封鎖）"""
+    """渲染深色金融報表（純原生 HTML，長文字自動換行防水平跑版，免除 pandas DLL 依賴）"""
     if not rows:
         return
     headers = list(rows[0].keys())
     th_html = "".join(f"<th>{html.escape(str(h))}</th>" for h in headers)
     body_rows = []
     for r in rows:
-        tds = "".join(f"<td>{html.escape(str(r[h]))}</td>" for h in headers)
-        body_rows.append(f"<tr>{tds}</tr>")
+        tds_parts = []
+        for h in headers:
+            val_str = str(r[h])
+            if len(val_str) > 26:
+                tds_parts.append(
+                    f"<td style='white-space:normal; min-width:200px; max-width:360px; line-height:1.45;'>{html.escape(val_str)}</td>"
+                )
+            else:
+                tds_parts.append(f"<td>{html.escape(val_str)}</td>")
+        body_rows.append(f"<tr>{''.join(tds_parts)}</tr>")
     table_html = f"<div class='fin-table-wrap'><table class='fin-table'><thead><tr>{th_html}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
     st.markdown(table_html, unsafe_allow_html=True)
 
 
 def init_state() -> None:
+    schema_mismatch = st.session_state.get("app_schema_version") != APP_SCHEMA_VERSION
+    if schema_mismatch:
+        prev_data_mode = getattr(st.session_state.get("market_data"), "data_mode", "demo")
+        prev_scen = getattr(
+            st.session_state.get("mock_broker"),
+            "scenario_key",
+            os.getenv("DEMO_DEFAULT_SCENARIO", "scenario_a_balanced"),
+        )
+        old_lb = st.session_state.get("live_broker")
+        prev_host = getattr(old_lb, "host", os.getenv("IB_HOST", "127.0.0.1"))
+        prev_port = int(getattr(old_lb, "port", int(os.getenv("IB_PORT", "7497"))))
+        prev_cid = int(getattr(old_lb, "client_id", int(os.getenv("IB_CLIENT_ID", "18"))))
+        if old_lb is not None and getattr(old_lb, "is_connected", False):
+            try:
+                old_lb.disconnect()
+            except Exception:
+                pass
+        st.session_state.market_data = MarketDataProvider(data_mode=prev_data_mode)
+        st.session_state.macro_provider = MacroContextProvider()
+        st.session_state.mock_broker = MockIBAdapter(st.session_state.market_data, scenario_key=prev_scen)
+        st.session_state.live_broker = LiveIBAdapter(
+            st.session_state.market_data,
+            host=prev_host,
+            port=prev_port,
+            client_id=prev_cid,
+        )
+        st.session_state.app_schema_version = APP_SCHEMA_VERSION
+
     if "market_data" not in st.session_state or not hasattr(st.session_state.market_data, "data_mode"):
         st.session_state.market_data = MarketDataProvider(data_mode="demo")
-    if "macro_provider" not in st.session_state:
+    if "macro_provider" not in st.session_state or not hasattr(st.session_state.macro_provider, "parse_fred_walcl_csv"):
         st.session_state.macro_provider = MacroContextProvider()
-    if "mock_broker" not in st.session_state or not hasattr(st.session_state.mock_broker, "get_quote"):
+    if "mock_broker" not in st.session_state or not hasattr(st.session_state.mock_broker, "cancel_order"):
         st.session_state.mock_broker = MockIBAdapter(
             st.session_state.market_data,
             scenario_key=os.getenv("DEMO_DEFAULT_SCENARIO", "scenario_a_balanced"),
         )
-    if "live_broker" not in st.session_state or not hasattr(st.session_state.live_broker, "get_quote"):
+    if "live_broker" not in st.session_state or not hasattr(st.session_state.live_broker, "cancel_order"):
         st.session_state.live_broker = LiveIBAdapter(
             st.session_state.market_data,
             host=os.getenv("IB_HOST", "127.0.0.1"),
@@ -472,16 +536,14 @@ data_badge = {"demo": "示範資料", "live": "Yahoo 聯網計算", "custom": "�
 short_acct = summary.account_id.split(" ")[0]
 
 st.markdown(
-    f"""
-    <div class="hero-bar">
-        <div class="hero-title">🛡️ LiquidityGuard AI — 盈透證券 (IBKR) 帳戶流動性核心風控戰情室</div>
-        <div class="hero-badge">{mode_badge} ｜ 帳號 {html.escape(short_acct)} ｜ 參數：{data_badge}</div>
-    </div>
-    <div class="philosophy-banner">
-    📌 <b>目前載入帳本：</b>{html.escape(summary.scenario_name)}<br>
-    💡 <b>風控核心與規則來源：</b>依 <a href="https://www.ibkrcampus.com/campus/glossary/excess-liquidity/" target="_blank" style="color:#38bdf8;">IBKR 官方規範</a>，IBKR 不提供傳統數日追繳寬限期，一旦 <code>Excess Liquidity &lt; $0</code> 系統可隨時自動市價平倉（Cushion 低於約 10% 僅發送禮貌提醒，不保證寬限期）。本系統設定之 <b>15% / 10% 警戒燈號</b>與<b>等效維持率 (ELV÷MMR)</b> 為本專案自訂風控指標，僅輸出條件試算結果，<b>不提供個人化投資建議</b>。
-    </div>
-    """,
+    f"<div class='hero-bar'>"
+    f"<div class='hero-title'>🛡️ LiquidityGuard AI — 盈透證券 (IBKR) 帳戶流動性核心風控戰情室</div>"
+    f"<div class='hero-badge'>{mode_badge} ｜ 帳號 {html.escape(short_acct)} ｜ 參數：{data_badge}</div>"
+    f"</div>"
+    f"<div class='philosophy-banner'>"
+    f"📌 <b>目前載入帳本：</b>{html.escape(summary.scenario_name)}<br>"
+    f"💡 <b>風控核心與規則來源：</b>依 <a href='https://www.ibkrcampus.com/campus/glossary/excess-liquidity/' target='_blank' style='color:#38bdf8;'>IBKR 官方規範</a>，IBKR 不提供傳統數日追繳寬限期，一旦 <code>Excess Liquidity &lt; $0</code> 系統可隨時自動市價平倉（Cushion 低於約 10% 僅發送禮貌提醒，不保證寬限期）。本系統設定之 <b>15% / 10% 警戒燈號</b>與<b>等效維持率 (ELV÷MMR)</b> 為本專案自訂風控指標，僅輸出條件試算結果，<b>不提供個人化投資建議</b>。"
+    f"</div>",
     unsafe_allow_html=True,
 )
 
@@ -537,40 +599,14 @@ stop_cls = "sub-bad" if summary.unprotected_positions_count > 0 else "sub-good"
 stop_tag = "⚠️ 未附帶停損單" if summary.unprotected_positions_count > 0 else "🟢 全數附帶停損單"
 
 st.markdown(
-    f"""
-    <div class="kpi-grid">
-        <div class="kpi-card">
-            <div class="kpi-label">淨清算價值 (NLV)</div>
-            <div class="kpi-val">${summary.net_liquidation:,.0f}</div>
-            <div class="kpi-sub sub-neutral">總持倉 ${summary.gross_position_value:,.0f}</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">超額流動性 (Excess Liq.)</div>
-            <div class="kpi-val">${summary.excess_liquidity:,.0f}</div>
-            <div class="kpi-sub {ex_cls}">MMR ${summary.maint_margin_req:,.0f} ({mmr_src_txt})</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">IB Cushion 緩衝率</div>
-            <div class="kpi-val">{cushion_pct:.1f}%</div>
-            <div class="kpi-sub {cushion_cls}">{cushion_tag}</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">Beta 風險調整後槓桿</div>
-            <div class="{beta_val_cls}">{summary.beta_weighted_leverage:.2f}x</div>
-            <div class="kpi-sub {lev_cls}">{lev_sub}</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">距離強平可承受大盤跌幅</div>
-            <div class="kpi-val">{dist_str}</div>
-            <div class="kpi-sub {dist_cls}">可用資金 ${summary.available_funds:,.0f}</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label">未設停損持倉數</div>
-            <div class="kpi-val">{summary.unprotected_positions_count} 檔</div>
-            <div class="kpi-sub {stop_cls}">{stop_tag}</div>
-        </div>
-    </div>
-    """,
+    f"<div class='kpi-grid'>"
+    f"<div class='kpi-card'><div class='kpi-label'>淨清算價值 (NLV)</div><div class='kpi-val'>${summary.net_liquidation:,.0f}</div><div class='kpi-sub sub-neutral'>總持倉 ${summary.gross_position_value:,.0f}</div></div>"
+    f"<div class='kpi-card'><div class='kpi-label'>超額流動性 (Excess Liq.)</div><div class='kpi-val'>${summary.excess_liquidity:,.0f}</div><div class='kpi-sub {ex_cls}'>MMR ${summary.maint_margin_req:,.0f} ({mmr_src_txt})</div></div>"
+    f"<div class='kpi-card'><div class='kpi-label'>IB Cushion 緩衝率</div><div class='kpi-val'>{cushion_pct:.1f}%</div><div class='kpi-sub {cushion_cls}'>{cushion_tag}</div></div>"
+    f"<div class='kpi-card'><div class='kpi-label'>Beta 風險調整後槓桿</div><div class='{beta_val_cls}'>{summary.beta_weighted_leverage:.2f}x</div><div class='kpi-sub {lev_cls}'>{lev_sub}</div></div>"
+    f"<div class='kpi-card'><div class='kpi-label'>距離強平可承受大盤跌幅</div><div class='kpi-val'>{dist_str}</div><div class='kpi-sub {dist_cls}'>可用資金 ${summary.available_funds:,.0f}</div></div>"
+    f"<div class='kpi-card'><div class='kpi-label'>未設停損持倉數</div><div class='kpi-val'>{summary.unprotected_positions_count} 檔</div><div class='kpi-sub {stop_cls}'>{stop_tag}</div></div>"
+    f"</div>",
     unsafe_allow_html=True,
 )
 
@@ -724,6 +760,51 @@ with st.expander("📊 展開即時帳戶流動性表盤與持倉風險係數明
                                 st.error(f"補掛停損單失敗：{exc}")
         else:
             st.info("目前帳上無持倉部位。")
+
+        open_orders = broker.get_open_orders() if hasattr(broker, "get_open_orders") else []
+        if open_orders:
+            st.markdown(f"##### 📋 目前未成交掛單（共 {len(open_orders)} 筆 · 支援撤銷刪單）")
+            render_fin_table(
+                [
+                    {
+                        "委託編號": f"#{o['order_id']}",
+                        "標的": o["symbol"],
+                        "方向": o["side"],
+                        "單別": o["order_type"],
+                        "數量": f"{float(o['quantity']):g}",
+                        "價格 / 觸發價": f"${float(o['price']):,.4f}" if float(o.get("price", 0) or 0) > 0 else "市價",
+                        "狀態": o["status"],
+                    }
+                    for o in open_orders
+                ]
+            )
+            co_c1, co_c2 = st.columns([2.4, 1.2])
+            sel_cancel_id = co_c1.selectbox(
+                "選擇欲撤銷之未成交掛單",
+                options=[int(o["order_id"]) for o in open_orders],
+                format_func=lambda oid: next(
+                    f"#{o['order_id']} · {o['side']} {float(o['quantity']):g} {o['symbol']} {o['order_type']} @ ${float(o['price']):,.2f} ({o['status']})"
+                    for o in open_orders
+                    if int(o["order_id"]) == oid
+                ),
+                key="cancel_oid_sel",
+            )
+            with co_c2:
+                st.write("")
+                st.write("")
+                if summary.real_trading_blocked:
+                    st.button("🔒 真實帳戶鎖定撤單", key="cancel_real_locked_btn", disabled=True, width="stretch")
+                else:
+                    if st.button("🗑️ 撤銷選取掛單 (刪單)", key="exec_cancel_ord_btn", width="stretch"):
+                        try:
+                            c_res = broker.cancel_order(int(sel_cancel_id))
+                            if str(c_res.get("status", "")).startswith("ERROR"):
+                                st.error(str(c_res.get("message", "撤單失敗")))
+                            else:
+                                st.success(f"已撤銷掛單 #{sel_cancel_id} ({c_res.get('symbol', '')})")
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"撤單失敗：{exc}")
 
 
 # ----------------------------------------------------------------------
@@ -1196,8 +1277,10 @@ with tab_stress:
     st.markdown("#### 🌐 五大總經支柱即時看板（通膨利率 · 就業成長 · 債市信用 · 美元匯率 · 聯準會流動性）")
 
     def _fmt_macro_delta(key: str, suffix: str = "", scale: float = 1.0, decimals: int = 2) -> tuple[str, str]:
-        d_val = macro_snap.deltas.get(key)
-        period = macro_snap.delta_units.get(key, "較前次")
+        deltas_map = getattr(macro_snap, "deltas", None) or {}
+        units_map = getattr(macro_snap, "delta_units", None) or {}
+        d_val = deltas_map.get(key)
+        period = units_map.get(key, "較前次")
         if d_val is None:
             return f"{period} 無前值", "sub-neutral"
         v = d_val * scale
@@ -1354,7 +1437,8 @@ with tab_stress:
     imminent_evs = [e for e in upcoming_evs if e.days_until is not None and e.days_until <= 14]
     if imminent_evs:
         imm_txt = " ｜ ".join(
-            f"**D-{e.days_until} ({e.event_date} {e.weekday_zh})** {e.title}" + (" ⭐持倉" if e.is_held_position else "")
+            f"**D-{e.days_until} ({e.event_date}{(' ' + getattr(e, 'weekday_zh', '')) if getattr(e, 'weekday_zh', '') else ''})** {e.title}"
+            + (" ⭐持倉" if e.is_held_position else "")
             for e in imminent_evs[:4]
         )
         st.warning(f"⏰ **未來 14 天內高波動事件預警**：{imm_txt}")
@@ -1364,7 +1448,7 @@ with tab_stress:
             [
                 {
                     "倒數": f"D-{e.days_until}" if e.days_until is not None else "-",
-                    "日期": f"{e.event_date} ({e.weekday_zh})" if e.weekday_zh else e.event_date,
+                    "日期": f"{e.event_date} ({getattr(e, 'weekday_zh', '')})" if getattr(e, "weekday_zh", "") else e.event_date,
                     "類型": e.category,
                     "事件名稱": f"⭐ {e.title}" if e.is_held_position else e.title,
                     "關聯標的": f"{e.symbol} (目前持倉)" if e.is_held_position else (e.symbol or "總經全市場"),

@@ -84,7 +84,15 @@ class FakeLiveBroker(BrokerAdapter):
     def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
         if is_real_trading_blocked(self.account_id, True):
             raise PermissionError("Real account stop-loss blocked")
-        return {"status": "SUBMITTED", "symbol": symbol.upper(), "side": "SELL", "order_type": "STP", "quantity": 100.0, "stop_price": stop_price}
+        return {"status": "SUBMITTED", "order_id": 9001, "symbol": symbol.upper(), "side": "SELL", "order_type": "STP", "quantity": 100.0, "stop_price": stop_price}
+
+    def get_open_orders(self) -> List[Dict[str, str | float | int]]:
+        return []
+
+    def cancel_order(self, order_id: int) -> Dict[str, str | int]:
+        if is_real_trading_blocked(self.account_id, True):
+            raise PermissionError("Real account cancel blocked")
+        return {"status": "CANCELLED", "order_id": int(order_id), "symbol": "AAPL"}
 
 
 # ======================================================================
@@ -518,3 +526,31 @@ def test_attach_stop_loss_to_unprotected_positions_and_real_account_lock() -> No
     fb_real = FakeLiveBroker("U1234567", real_sum, [], ccy)
     with pytest.raises(PermissionError):
         fb_real.attach_stop_loss("AAPL", 220.0)
+
+
+# ======================================================================
+# 未成交掛單查詢、撤銷刪單與真實帳戶撤單保護測試
+# ======================================================================
+def test_open_orders_and_cancel_order_plus_real_account_lock() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    open_before = broker_a.get_open_orders()
+    assert len(open_before) == 3  # SPY, NVDA, TLT 有停損單；AAPL 無
+
+    # 撤銷其中一筆模擬停損單
+    first_oid = int(open_before[0]["order_id"])
+    res = broker_a.cancel_order(first_oid)
+    assert "CANCELLED" in str(res["status"])
+    assert len(broker_a.get_open_orders()) == 2
+    assert broker_a.get_account_summary().unprotected_positions_count == 2
+
+    # 撤銷不存在的單號必須回傳 ERROR
+    err = broker_a.cancel_order(99999)
+    assert err["status"] == "ERROR"
+
+    # 真實帳戶 (U1234567) 必須鎖定撤單
+    ccy = [CurrencyBalance(currency="USD", cash_balance=50_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0)]
+    real_sum = compute_account_summary_from_holdings("U1234567", "Real", True, [], ccy)
+    fb_real = FakeLiveBroker("U1234567", real_sum, [], ccy)
+    with pytest.raises(PermissionError):
+        fb_real.cancel_order(1001)

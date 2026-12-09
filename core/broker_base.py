@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import AccountSummary, CurrencyBalance, OrderProposal, Position, Quote
 
@@ -66,3 +66,11 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def attach_stop_loss(self, symbol: str, stop_price: float) -> Dict[str, str | float]:
         """針對既有未設停損之持倉補掛獨立保護性停損單 (STP)；真實帳戶依實盤安全鎖保護。"""
+
+    @abstractmethod
+    def get_open_orders(self) -> List[Dict[str, Any]]:
+        """取得目前所有未成交之活躍委託單（order_id, symbol, side, order_type, quantity, price, status）。"""
+
+    @abstractmethod
+    def cancel_order(self, order_id: int) -> Dict[str, Any]:
+        """依委託編號撤銷未成交委託單；真實帳戶依實盤安全鎖保護。"""

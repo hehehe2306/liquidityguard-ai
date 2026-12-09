@@ -624,23 +624,28 @@ class LiveIBAdapter(BrokerAdapter):
             parent_order = self._build_order(proposal)
             trade = self._ib.placeOrder(contract, parent_order)
 
+            stop_trade = None
             if proposal.stop_loss_price and proposal.stop_loss_price > 0:
                 reverse_action = "SELL" if proposal.side == OrderSide.BUY else "BUY"
                 stop_order = StopOrder(reverse_action, proposal.quantity, proposal.stop_loss_price)
-                self._ib.placeOrder(contract, stop_order)
+                stop_trade = self._ib.placeOrder(contract, stop_order)
 
             await asyncio.sleep(0.5)
-            return trade
+            return trade, stop_trade
 
-        trade = self._run_coro(_do_exec(), timeout=8.0)
-        return {
+        trade, stop_trade = self._run_coro(_do_exec(), timeout=8.0)
+        res_dict: Dict[str, str | float] = {
             "status": trade.orderStatus.status or "SUBMITTED",
+            "order_id": int(getattr(trade.order, "orderId", 0) or 0),
             "symbol": proposal.symbol.upper(),
             "side": proposal.side.value,
             "quantity": proposal.quantity,
             "avg_fill_price": float(trade.orderStatus.avgFillPrice or proposal.limit_price or 0.0),
             "stop_loss_attached": proposal.stop_loss_price or 0.0,
         }
+        if stop_trade is not None:
+            res_dict["stop_order_id"] = int(getattr(stop_trade.order, "orderId", 0) or 0)
+        return res_dict
 
     def execute_fx_conversion(self, from_currency: str, to_currency: str, to_amount: float) -> Dict[str, str | float]:
         if not self.is_connected:
@@ -705,9 +710,99 @@ class LiveIBAdapter(BrokerAdapter):
         trade = self._run_coro(_do_stop(), timeout=8.0)
         return {
             "status": trade.orderStatus.status or "SUBMITTED",
+            "order_id": int(getattr(trade.order, "orderId", 0) or 0),
             "symbol": sym,
             "side": reverse_action,
             "order_type": "STP",
             "quantity": qty_abs,
             "stop_price": stop_px,
+        }
+
+    def get_open_orders(self) -> List[Dict[str, Any]]:
+        if not self.is_connected:
+            return []
+
+        async def _fetch_open():
+            try:
+                await self._ib.reqOpenOrdersAsync()
+            except Exception:
+                pass
+            return list(self._ib.openTrades())
+
+        trades = self._run_coro(_fetch_open(), timeout=8.0)
+        terminal_statuses = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+        rows: List[Dict[str, Any]] = []
+        for tr in trades:
+            try:
+                status_str = str(getattr(tr.orderStatus, "status", "") or "")
+                if status_str in terminal_statuses:
+                    continue
+                c = tr.contract
+                o = tr.order
+                sec_type = str(getattr(c, "secType", "") or "")
+                sym = (
+                    f"{getattr(c, 'symbol', '')}.{getattr(c, 'currency', '')}"
+                    if sec_type == "CASH"
+                    else str(getattr(c, "symbol", "") or "")
+                )
+                otype = str(getattr(o, "orderType", "") or "")
+                lmt_p = float(getattr(o, "lmtPrice", 0) or 0.0)
+                aux_p = float(getattr(o, "auxPrice", 0) or 0.0)
+                if lmt_p > 1e12:
+                    lmt_p = 0.0
+                if aux_p > 1e12:
+                    aux_p = 0.0
+                px = lmt_p if otype == "LMT" else (aux_p or lmt_p)
+                rows.append(
+                    {
+                        "order_id": int(getattr(o, "orderId", 0) or 0),
+                        "symbol": sym,
+                        "side": str(getattr(o, "action", "") or ""),
+                        "order_type": otype,
+                        "quantity": float(getattr(o, "totalQuantity", 0) or 0.0),
+                        "price": round(px, 4),
+                        "status": status_str or "Submitted",
+                    }
+                )
+            except Exception:
+                continue
+        rows.sort(key=lambda r: int(r["order_id"]))
+        return rows
+
+    def cancel_order(self, order_id: int) -> Dict[str, Any]:
+        if not self.is_connected:
+            raise RuntimeError("IBKR 尚未連線，無法撤銷委託單")
+        if is_real_trading_blocked(self._account_id, True):
+            raise PermissionError(
+                f"偵測到非 D 開頭之真實帳戶 ({self._account_id})，系統已強制鎖定撤單功能以保護實盤資金。"
+            )
+        target_id = int(order_id)
+
+        async def _do_cancel():
+            found = next(
+                (tr for tr in self._ib.openTrades() if int(getattr(tr.order, "orderId", -1) or -1) == target_id),
+                None,
+            )
+            if found is None:
+                try:
+                    await self._ib.reqOpenOrdersAsync()
+                except Exception:
+                    pass
+                found = next(
+                    (tr for tr in self._ib.openTrades() if int(getattr(tr.order, "orderId", -1) or -1) == target_id),
+                    None,
+                )
+            if found is None:
+                return None
+            self._ib.cancelOrder(found.order)
+            await asyncio.sleep(0.8)
+            return found
+
+        tr_cancelled = self._run_coro(_do_cancel(), timeout=8.0)
+        if tr_cancelled is None:
+            return {"status": "ERROR", "message": f"TWS 目前查無未成交委託單 #{target_id}"}
+        return {
+            "status": "CANCELLED",
+            "order_id": target_id,
+            "symbol": str(getattr(tr_cancelled.contract, "symbol", "") or ""),
         }

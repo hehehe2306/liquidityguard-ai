@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
 from core.market_data import MarketDataProvider
@@ -261,6 +261,37 @@ class MockIBAdapter(BrokerAdapter):
         }
         self.order_history.append(record)
         return record
+
+    def get_open_orders(self) -> List[Dict[str, Any]]:
+        open_list: List[Dict[str, Any]] = []
+        for idx, p in enumerate(self.positions, start=1):
+            if p.stop_loss_price is not None and p.stop_loss_price > 0:
+                open_list.append(
+                    {
+                        "order_id": 1000 + idx,
+                        "symbol": p.symbol,
+                        "side": "SELL" if p.quantity > 0 else "BUY",
+                        "order_type": "STP",
+                        "quantity": abs(p.quantity),
+                        "price": round(float(p.stop_loss_price), 4),
+                        "status": "PreSubmitted (模擬停損單)",
+                    }
+                )
+        return open_list
+
+    def cancel_order(self, order_id: int) -> Dict[str, Any]:
+        target_id = int(order_id)
+        for idx, p in enumerate(self.positions, start=1):
+            if (1000 + idx) == target_id and p.stop_loss_price is not None and p.stop_loss_price > 0:
+                p.stop_loss_price = None
+                rec: Dict[str, Any] = {
+                    "status": "CANCELLED (Simulated)",
+                    "order_id": target_id,
+                    "symbol": p.symbol,
+                }
+                self.order_history.append(rec)
+                return rec
+        return {"status": "ERROR", "message": f"查無未成交掛單 #{target_id}"}
 
 
 def compute_beta_leverage_and_coverage(
