@@ -7,12 +7,102 @@ Fed Liquidity QT/QE) plus upcoming FOMC/CPI/NFP/Earnings calendar directly to IB
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from typing import Dict, List, Optional, Tuple
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
+
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_TOKYO_TZ = timezone(timedelta(hours=9))
+_WEEKDAYS_ZH = ("週一", "週二", "週三", "週四", "週五", "週六", "週日")
+
+
+def _us_eastern_tz(d: date):
+    """回傳 America/New_York 時區；若環境缺少 tzdata 則依美國官方日光節約規則（3 月第 2 週日 ~ 11 月第 1 週日）換算。"""
+    try:
+        return ZoneInfo("America/New_York")
+    except Exception:
+        # 3 月第 2 個週日
+        mar1 = date(d.year, 3, 1)
+        dst_start = mar1 + timedelta(days=(6 - mar1.weekday()) % 7 + 7)
+        # 11 月第 1 個週日
+        nov1 = date(d.year, 11, 1)
+        dst_end = nov1 + timedelta(days=(6 - nov1.weekday()) % 7)
+        return timezone(timedelta(hours=-4 if dst_start <= d < dst_end else -5))
+
+
+def _resolve_tz(local_tz: str, ref_date: date):
+    if local_tz == "Asia/Taipei":
+        return _TAIPEI_TZ
+    if local_tz == "Asia/Tokyo":
+        return _TOKYO_TZ
+    if local_tz == "America/New_York":
+        return _us_eastern_tz(ref_date)
+    try:
+        return ZoneInfo(local_tz)
+    except Exception:
+        return timezone.utc
+
+
+def compute_taipei_time_label(
+    event_date: str,
+    local_time: Optional[str],
+    local_tz: str = "America/New_York",
+    category: str = "",
+) -> str:
+    """將官方當地發布時間（自動考量美東冬／夏令時差）換算為台北時間 (UTC+8) 顯示標籤。"""
+    try:
+        ev_d = date.fromisoformat(event_date)
+    except ValueError:
+        return "未公布時間"
+
+    if not local_time:
+        if category == "公司財報":
+            return "未公布時段（美股盤前或盤後）"
+        return "未公布具體時間"
+
+    lt = local_time.strip()
+    tz = _resolve_tz(local_tz, ev_d)
+
+    if lt == "after_hours":
+        dt_tpe = datetime(ev_d.year, ev_d.month, ev_d.day, 16, 0, tzinfo=tz).astimezone(_TAIPEI_TZ)
+        wd = _WEEKDAYS_ZH[dt_tpe.weekday()]
+        return f"{dt_tpe.strftime('%m/%d')} ({wd}) {dt_tpe.strftime('%H:%M')} 後（美股盤後）"
+
+    if lt == "pre_market":
+        dt_tpe = datetime(ev_d.year, ev_d.month, ev_d.day, 9, 30, tzinfo=tz).astimezone(_TAIPEI_TZ)
+        wd = _WEEKDAYS_ZH[dt_tpe.weekday()]
+        return f"{dt_tpe.strftime('%m/%d')} ({wd}) {dt_tpe.strftime('%H:%M')} 前（美股盤前）"
+
+    if "-" in lt and ":" in lt:
+        parts = [p.strip() for p in lt.split("-", 1)]
+        try:
+            h1, m1 = (int(x) for x in parts[0].split(":"))
+            h2, m2 = (int(x) for x in parts[1].split(":"))
+            dt1 = datetime(ev_d.year, ev_d.month, ev_d.day, h1, m1, tzinfo=tz).astimezone(_TAIPEI_TZ)
+            dt2 = datetime(ev_d.year, ev_d.month, ev_d.day, h2, m2, tzinfo=tz).astimezone(_TAIPEI_TZ)
+            if dt1.date() == ev_d:
+                return f"當日約 {dt1.strftime('%H:%M')}~{dt2.strftime('%H:%M')}"
+            wd = _WEEKDAYS_ZH[dt1.weekday()]
+            return f"{dt1.strftime('%m/%d')} ({wd}) 約 {dt1.strftime('%H:%M')}~{dt2.strftime('%H:%M')}"
+        except ValueError:
+            return lt
+
+    if ":" in lt:
+        try:
+            hh, mm = (int(x) for x in lt.split(":", 1))
+            dt_tpe = datetime(ev_d.year, ev_d.month, ev_d.day, hh, mm, tzinfo=tz).astimezone(_TAIPEI_TZ)
+            if dt_tpe.date() == ev_d:
+                return f"當日 {dt_tpe.strftime('%H:%M')}"
+            wd = _WEEKDAYS_ZH[dt_tpe.weekday()]
+            return f"{dt_tpe.strftime('%m/%d')} ({wd}) {dt_tpe.strftime('%H:%M')}（次日凌晨）"
+        except ValueError:
+            return lt
+
+    return lt
 
 
 class MacroSnapshot(BaseModel):
@@ -73,7 +163,13 @@ class CalendarEvent(BaseModel):
     symbol: Optional[str] = Field(None, description="若為個股財報，標示對應標的代號（如 NVDA, AAPL）")
     expected_gap_atr_mult: float = Field(3.0, description="事件日歷史常見跳空倍數（相對於平時 14 日 ATR）")
     impact_note: str = Field(..., description="對股價、匯率或 IBKR 保證金之潛在影響說明")
-    source: str = Field("schedule_ref", description="來源代碼：schedule_ref / demo / custom")
+    source: str = Field("schedule_ref", description="來源代碼：schedule_ref / nasdaq / demo / custom")
+    local_time: Optional[str] = Field(
+        None,
+        description="官方當地發布時間（如 14:00、08:30、11:30-12:30、after_hours、pre_market；未知為 None）",
+    )
+    local_tz: str = Field("America/New_York", description="官方發布時區（America/New_York / Asia/Tokyo / Asia/Taipei）")
+    taipei_time_label: str = Field("", description="換算後之台北時間 (UTC+8) 顯示標籤")
     days_until: Optional[int] = Field(None, description="距離今天尚餘天數")
     weekday_zh: str = Field("", description="中文星期幾（如 週四）")
     is_held_position: bool = Field(False, description="是否為目前帳上持有之標的")
@@ -186,11 +282,13 @@ MACRO_DELTA_PERIOD_LABELS: Dict[str, str] = {
 DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
     CalendarEvent(
         event_date="2026-12-09",
-        title="聯準會 FOMC 利率決議與點陣圖公布（美東 14:00）",
+        title="聯準會 FOMC 利率決議與點陣圖公布",
         category="FOMC 利率決議",
         expected_gap_atr_mult=4.0,
-        impact_note="直接影響聯邦基準利率與 IBKR 美元融資成本，記者會期間股匯波動顯著放大（12/8–9 會議）。",
+        impact_note="直接影響聯邦基準利率與 IBKR 美元融資成本，記者會（台北 03:30）期間股匯波動顯著放大（12/8–9 會議）。",
         source="schedule_ref",
+        local_time="14:00",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2026-12-10",
@@ -199,14 +297,18 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.5,
         impact_note="通膨高於預期時美債殖利率急升、高 Beta 科技股與長債 TLT 易出現盤前跳空。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2026-12-18",
         title="日本央行 (BOJ) 利率決議會議",
         category="央行會議",
         expected_gap_atr_mult=3.0,
-        impact_note="影響美日利差與日圓套利交易資金流向，關聯 USD.JPY 外匯部位與 JPY 抵押價值（12/17–18 會議）。",
+        impact_note="影響美日利差與日圓套利交易資金流向，關聯 USD.JPY 外匯部位與 JPY 抵押價值（12/17–18 會議，無固定分鐘）。",
         source="schedule_ref",
+        local_time="11:30-12:30",
+        local_tz="Asia/Tokyo",
     ),
     CalendarEvent(
         event_date="2026-12-23",
@@ -215,6 +317,8 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=2.5,
         impact_note="聯準會最重視的通膨指標，影響市場對後續降息／升息路徑定價。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-01-08",
@@ -223,6 +327,8 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.5,
         impact_note="就業大幅轉弱易觸發景氣衰退定價，企業獲利預期下修將壓抑大盤與高槓桿部位。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-01-13",
@@ -231,14 +337,18 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.5,
         impact_note="年初通膨數據影響美債殖利率與高估值成長股折現率。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-01-27",
-        title="聯準會 FOMC 利率決議（2027 首次會議，美東 14:00）",
+        title="聯準會 FOMC 利率決議（2027 首次會議）",
         category="FOMC 利率決議",
         expected_gap_atr_mult=3.8,
-        impact_note="決定年初基準利率與縮表 (QT) 節奏，牽動市場總流動性與融資利率（1/26–27 會議）。",
+        impact_note="決定年初基準利率與縮表 (QT) 節奏，記者會（台北 03:30）牽動市場總流動性與融資利率（1/26–27 會議）。",
         source="schedule_ref",
+        local_time="14:00",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-02-05",
@@ -247,6 +357,8 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.5,
         impact_note="含年度基準修訂之就業報告，數據意外常牽動美債殖利率與大盤盤前波動。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-02-11",
@@ -255,6 +367,8 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.5,
         impact_note="年初 CPI 權重調整與季調更新，易對高估值成長股與長債造成跳空衝擊。",
         source="schedule_ref",
+        local_time="08:30",
+        local_tz="America/New_York",
     ),
 ]
 
@@ -268,6 +382,8 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=4.5,
         impact_note="TSLA 財報盤後跳空常達 4~5 倍 ATR，高槓桿或未設停損部位易產生穿價滑損。",
         source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-01-29",
@@ -277,6 +393,8 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=3.0,
         impact_note="權值龍頭財報指引牽動那斯達克與 SPY 整體風險偏好。",
         source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-02-02",
@@ -286,6 +404,8 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=5.0,
         impact_note="高 Beta 成長股財報隔夜波動劇烈，盤後停損不易以預期價成交。",
         source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
     ),
     CalendarEvent(
         event_date="2027-02-24",
@@ -295,6 +415,8 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
         expected_gap_atr_mult=4.5,
         impact_note="AI 資本支出與半導體景氣風向球，常連動 TQQQ 與大盤科技板塊大幅跳空。",
         source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
     ),
 ]
 
@@ -346,6 +468,8 @@ class MacroContextProvider:
         symbol: Optional[str] = None,
         expected_gap_atr_mult: float = 4.0,
         impact_note: str = "使用者自訂關注事件，建議留意事件前後保證金緩衝與跳空風險。",
+        local_time: Optional[str] = None,
+        local_tz: str = "America/New_York",
     ) -> None:
         clean_sym = symbol.strip().upper() if symbol and symbol.strip() else None
         self.custom_calendar_events.append(
@@ -357,6 +481,8 @@ class MacroContextProvider:
                 expected_gap_atr_mult=float(expected_gap_atr_mult),
                 impact_note=impact_note.strip() or "自訂事件",
                 source="custom",
+                local_time=local_time,
+                local_tz=local_tz,
             )
         )
 
@@ -453,7 +579,7 @@ class MacroContextProvider:
         today: Optional[date] = None,
         data_mode: str = "demo",
     ) -> List[CalendarEvent]:
-        ref_day = today or datetime.now(timezone.utc).date()
+        ref_day = today or datetime.now(_TAIPEI_TZ).date()
         held_list = list(held_symbols or [])
         held_set = {s.upper() for s in held_list}
 
@@ -471,11 +597,18 @@ class MacroContextProvider:
                 continue
             delta = (ev_d - ref_day).days
             if 0 <= delta <= days_ahead:
-                wd_zh = ("週一", "週二", "週三", "週四", "週五", "週六", "週日")[ev_d.weekday()]
+                wd_zh = _WEEKDAYS_ZH[ev_d.weekday()]
+                tpe_lbl = compute_taipei_time_label(
+                    ev.event_date,
+                    ev.local_time,
+                    ev.local_tz,
+                    ev.category,
+                )
                 copy_ev = ev.model_copy(
                     update={
                         "days_until": delta,
                         "weekday_zh": wd_zh,
+                        "taipei_time_label": tpe_lbl,
                         "is_held_position": bool(ev.symbol and ev.symbol.upper() in held_set),
                     }
                 )

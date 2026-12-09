@@ -616,3 +616,13 @@ def test_calendar_official_dates_and_live_nasdaq_earnings() -> None:
     assert any(e.symbol == "TSLA" and e.event_date == "2027-01-27" and e.source == "nasdaq" and e.is_held_position for e in evs_live)
     assert not any(e.symbol == "NVDA" for e in evs_live)
     assert any(e.event_date == "2026-12-09" and e.days_until == 0 and e.weekday_zh == "週三" for e in evs_live)
+
+    # 5. 台北時間 (UTC+8) 換算驗證（含冬令／夏令日光節約、跨日凌晨、日本央行與盤後）
+    from core.macro_context import compute_taipei_time_label
+
+    assert "12/10 (週四) 03:00" in compute_taipei_time_label("2026-12-09", "14:00", "America/New_York")  # 冬令 EST +13h
+    assert "07/16 (週四) 02:00" in compute_taipei_time_label("2026-07-15", "14:00", "America/New_York")  # 夏令 EDT +12h
+    assert compute_taipei_time_label("2026-12-10", "08:30", "America/New_York") == "當日 21:30"
+    assert compute_taipei_time_label("2026-12-18", "11:30-12:30", "Asia/Tokyo") == "當日約 10:30~11:30"
+    assert "05:00 後" in compute_taipei_time_label("2027-01-28", "after_hours", "America/New_York")
+    assert "未公布時段" in compute_taipei_time_label("2027-01-27", None, "America/New_York", "公司財報")

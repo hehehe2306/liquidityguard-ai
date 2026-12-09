@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.09.v6"
+APP_SCHEMA_VERSION = "2026.12.09.v7"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -1459,7 +1459,7 @@ with tab_stress:
     imminent_evs = [e for e in upcoming_evs if e.days_until is not None and e.days_until <= 14]
     if imminent_evs:
         imm_txt = " ｜ ".join(
-            f"**D-{e.days_until} ({e.event_date}{(' ' + getattr(e, 'weekday_zh', '')) if getattr(e, 'weekday_zh', '') else ''})** {e.title}"
+            f"**D-{e.days_until} ({e.event_date}{(' ' + getattr(e, 'weekday_zh', '')) if getattr(e, 'weekday_zh', '') else ''} · 台北 {getattr(e, 'taipei_time_label', '')})** {e.title}"
             + (" ⭐持倉" if e.is_held_position else "")
             for e in imminent_evs[:4]
         )
@@ -1470,7 +1470,8 @@ with tab_stress:
             [
                 {
                     "倒數": f"D-{e.days_until}" if e.days_until is not None else "-",
-                    "日期": f"{e.event_date} ({getattr(e, 'weekday_zh', '')})" if getattr(e, "weekday_zh", "") else e.event_date,
+                    "日期（美東／當地）": f"{e.event_date} ({getattr(e, 'weekday_zh', '')})" if getattr(e, "weekday_zh", "") else e.event_date,
+                    "公布時間（台北 UTC+8）": getattr(e, "taipei_time_label", "") or "-",
                     "類型": e.category,
                     "事件名稱": f"⭐ {e.title}" if e.is_held_position else e.title,
                     "關聯標的": f"{e.symbol} (目前持倉)" if e.is_held_position else (e.symbol or "總經全市場"),
@@ -1513,9 +1514,22 @@ with tab_stress:
         new_ev_title = ae2.text_input("事件名稱", value="MSFT 季度財報公布（盤後）", key="new_ev_title")
         new_ev_cat = ae3.selectbox("分類", options=["公司財報", "FOMC 利率決議", "CPI 通膨數據", "非農就業 NFP", "央行會議", "自訂事件"], key="new_ev_cat")
         new_ev_sym = ae4.text_input("標的代號（選填）", value="MSFT", key="new_ev_sym")
-        ae5, ae6 = st.columns([1.0, 3.0])
-        new_ev_gap = ae5.number_input("預期跳空 (x ATR)", min_value=1.0, max_value=10.0, value=4.0, step=0.5, key="new_ev_gap")
-        new_ev_note = ae6.text_input("風險傳導備註", value="盤後財報指引變動可能導致隔夜跳空穿價。", key="new_ev_note")
+        ae5, ae6, ae7 = st.columns([1.2, 0.9, 2.5])
+        time_slot_options = {
+            "after_hours": "美股盤後（16:00 ET）",
+            "pre_market": "美股盤前（09:30 ET 前）",
+            "08:30": "美東 08:30（CPI / NFP / PCE）",
+            "14:00": "美東 14:00（FOMC 決議）",
+            "": "未定 / 不指定",
+        }
+        new_ev_slot = ae5.selectbox(
+            "公布時段（自動換算台北時間）",
+            options=list(time_slot_options.keys()),
+            format_func=lambda k: time_slot_options[k],
+            key="new_ev_slot",
+        )
+        new_ev_gap = ae6.number_input("預期跳空 (x ATR)", min_value=1.0, max_value=10.0, value=4.0, step=0.5, key="new_ev_gap")
+        new_ev_note = ae7.text_input("風險傳導備註", value="盤後財報指引變動可能導致隔夜跳空穿價。", key="new_ev_note")
         if st.button("📅 加入事件日曆", key="add_cal_ev_btn"):
             macro_provider.add_custom_calendar_event(
                 event_date=new_ev_date.isoformat(),
@@ -1524,6 +1538,8 @@ with tab_stress:
                 symbol=new_ev_sym if new_ev_cat == "公司財報" or new_ev_sym.strip() else None,
                 expected_gap_atr_mult=new_ev_gap,
                 impact_note=new_ev_note,
+                local_time=new_ev_slot or None,
+                local_tz="America/New_York",
             )
             st.toast(f"已將「{new_ev_title}」加入事件日曆", icon="📅")
             st.rerun()
