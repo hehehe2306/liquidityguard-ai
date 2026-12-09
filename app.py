@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.09.v4"
+APP_SCHEMA_VERSION = "2026.12.09.v5"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -913,10 +913,13 @@ with tab_ai:
                     oc2.button("🔒 真實帳戶鎖單", key=f"locked_ord_{idx}", disabled=True, width="stretch")
                 elif is_expired:
                     if oc2.button("🔄 重新審查報價", key=f"recheck_ord_{idx}", width="stretch"):
+                        now_re = datetime.now(timezone.utc)
+                        fresh_q = broker.get_quote(po.symbol)
                         re_gate = PreTradeRiskGatekeeper()
-                        fresh_check = re_gate.evaluate(broker, market_data, po)
+                        fresh_check = re_gate.evaluate(broker, market_data, po, quote_override=fresh_q, now=now_re)
                         if fresh_check.verdict != RiskVerdict.UNAVAILABLE and fresh_check.submit_allowed and fresh_check.reference_price:
                             po.limit_price = fresh_check.reference_price
+                            po.quote_received_at = fresh_q.received_at if (fresh_q and fresh_q.received_at) else now_re
                             st.toast(f"已更新 {po.symbol} 最新報價 (${po.limit_price:,.2f}) 並重置 60 秒時效！", icon="🔄")
                         else:
                             st.error(f"重新審查未通過：{fresh_check.submit_block_reason}")

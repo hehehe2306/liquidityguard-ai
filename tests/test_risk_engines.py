@@ -304,6 +304,13 @@ def test_item2_quote_gate_and_real_account_lock() -> None:
     hit_ok, _ = check_limit_price_collar(OrderSide.BUY, 140.5, fresh_live_q)
     assert hit_ok is False
 
+    # 自訂／示範模式報價查詢須回傳當下 received_at，不因底稿建立超過 60 秒誤判為已逾時
+    md_custom = MarketDataProvider(data_mode="custom")
+    md_custom.seed_custom_from_demo()
+    md_custom._custom_profiles["NVDA"].as_of = now - timedelta(seconds=300)
+    q_fresh = md_custom.get_quote("NVDA")
+    assert q_fresh is not None and q_fresh.age_seconds(datetime.now(timezone.utc)) < 5.0
+
 
 # ======================================================================
 # 第 3 項 + 自訂模式測試：OLS Beta、波動度比上界、表外 missing、區間與涵蓋率

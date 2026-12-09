@@ -435,7 +435,7 @@ class MarketDataProvider:
                 ask=round(cp.price + half_sp, 4) if cp.spread_bps is not None else None,
                 close=cp.price,
                 source="custom",
-                received_at=cp.as_of or now,
+                received_at=now,
             )
 
         prof = self.get_profile(sym)
@@ -451,7 +451,7 @@ class MarketDataProvider:
             ask=round(prof.price + half_sp, 4) if prof.spread_bps is not None else None,
             close=prof.price,
             source=src,
-            received_at=prof.as_of or now,
+            received_at=now,
         )
 
     # ------------------------------------------------------------------
