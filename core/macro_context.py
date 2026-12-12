@@ -778,7 +778,12 @@ class MacroContextProvider:
             status = "規模參考"
         return latest_tril, status, wow_tril
 
-    def _fetch_text(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 6) -> Optional[str]:
+    def clear_live_cache(self) -> None:
+        """清除總經與財報快取，方便官方 API 暫時逾時後立即重試。"""
+        self._live_cache = None
+        self._earnings_cache.clear()
+
+    def _fetch_text(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 8) -> Optional[str]:
         req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -907,7 +912,11 @@ class MacroContextProvider:
             "dxy_index": "yahoo" if dxy_val is not None else "missing",
             "fed_balance_sheet_trillion": "fred" if walcl_tril is not None else "missing",
         }
-        self._live_cache = (today_utc, data, deltas, src_map, effr_date, walcl_status)
+        # 若所有 FRED 指標皆取得成功則全天快取；若部分端點暫時逾時，不永久鎖死缺資料，允許下次重試
+        if all(data.get(k) is not None for k in ("cpi_yoy_pct", "unemployment_rate_pct", "yield_spread_10y2y_pct", "fed_balance_sheet_trillion")):
+            self._live_cache = (today_utc, data, deltas, src_map, effr_date, walcl_status)
+        else:
+            self._live_cache = None
         return data, deltas, src_map, effr_date, walcl_status
 
     def get_snapshot(self, data_mode: str = "demo") -> MacroSnapshot:

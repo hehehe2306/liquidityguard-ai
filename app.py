@@ -1524,6 +1524,19 @@ with tab_stress:
         unsafe_allow_html=True,
     )
 
+    if market_data.data_mode == "live" and any(
+        macro_snap.data_sources.get(k) == "missing"
+        for k in ("cpi_yoy_pct", "unemployment_rate_pct", "yield_spread_10y2y_pct", "fed_balance_sheet_trillion")
+    ):
+        rc1, rc2 = st.columns([3.8, 1.2])
+        rc1.info(
+            "⚠️ **聖路易聯準會 (FRED) 公開伺服器目前暫時逾時無回應**（常見於週末系統維護）。"
+            "系統嚴格不捏造假數值；你可以稍後點右側按鈕重試、於下方展開手動填入，或切換為「內建示範資料」展示。"
+        )
+        if rc2.button("🔄 重試連線 FRED", width="stretch", key="retry_fred_btn"):
+            macro_provider.clear_live_cache()
+            st.rerun()
+
     with st.expander("📖 查看五大總經支柱傳導說明（並可自訂總經基準假設）", expanded=False):
         for m_note in macro_snap.transmission_notes:
             st.markdown(f"- {m_note}")
