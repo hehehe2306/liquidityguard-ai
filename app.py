@@ -1519,7 +1519,8 @@ with tab_stress:
         for title, val, d_txt, d_cls, src_txt in macro_cards
     )
     st.markdown(
-        f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(215px, 1fr)); gap:10px; margin-bottom:12px;'>{cards_html}</div>",
+        f"<style>.macro-grid-4x2{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px;}}@media(max-width:900px){{.macro-grid-4x2{{grid-template-columns:repeat(2,minmax(0,1fr));}}}}</style>"
+        f"<div class='macro-grid-4x2'>{cards_html}</div>",
         unsafe_allow_html=True,
     )
 
