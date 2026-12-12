@@ -509,67 +509,140 @@ class MacroContextProvider:
                 continue
         return None
 
-    def _fetch_nasdaq_earnings_date(self, symbol: str) -> Optional[str]:
-        """依標的代號向 Nasdaq 公開端點抓取下次財報日期（同 UTC 日快取，失敗或未公布回傳 None，不虛構）。"""
+    @staticmethod
+    def parse_nasdaq_last_reported_json(raw_text: str) -> Optional[str]:
+        """解析 Nasdaq `/api/company/{SYM}/earnings-surprise` 取得最近一次實際財報日 (YYYY-MM-DD)；ETF 回傳 None。"""
+        try:
+            payload = json.loads(raw_text)
+        except Exception:
+            return None
+        rows = (((payload.get("data") or {}).get("earningsSurpriseTable") or {}).get("rows")) or []
+        for row in rows:
+            raw_d = str(row.get("dateReported") or "").strip()
+            if not raw_d:
+                continue
+            for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%b %d, %Y"):
+                try:
+                    return datetime.strptime(raw_d, fmt).date().isoformat()
+                except ValueError:
+                    continue
+        return None
+
+    @staticmethod
+    def estimate_next_earnings_from_last(last_reported_iso: str, ref_today: Optional[date] = None) -> Optional[str]:
+        """依最近一次實際財報日以 91 天（13 週）季報週期推算下次參考日（遇週末順延至週一），明確作為非官方參考。"""
+        try:
+            d = date.fromisoformat(last_reported_iso)
+        except ValueError:
+            return None
+        base_today = ref_today or datetime.now(_TAIPEI_TZ).date()
+        # 避免極端舊資料無限迴圈，最多推進 8 季
+        for _ in range(8):
+            d = d + timedelta(days=91)
+            if d >= base_today:
+                break
+        if d.weekday() == 5:  # Saturday -> Monday
+            d += timedelta(days=2)
+        elif d.weekday() == 6:  # Sunday -> Monday
+            d += timedelta(days=1)
+        return d.isoformat()
+
+    def _fetch_nasdaq_earnings_info(self, symbol: str) -> Tuple[Optional[str], str, Optional[str]]:
+        """向 Nasdaq 查詢財報日：(1) 優先官方預告端點；(2) 未公布則依前季實際財報日 +91 天推算；ETF 回傳 None。"""
         sym = symbol.strip().upper()
         if not sym or "." in sym or "/" in sym:
-            return None
+            return None, "missing", None
         utc_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         cached = self._earnings_cache.get(sym)
         if cached is not None and cached[0] == utc_day:
-            return cached[1]
-        url = f"https://api.nasdaq.com/api/analyst/{sym}/earnings-date"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "application/json, text/plain, */*",
-                "Origin": "https://www.nasdaq.com",
-                "Referer": "https://www.nasdaq.com/",
-            },
-        )
+            if len(cached) == 2:
+                return cached[1], ("nasdaq" if cached[1] else "missing"), None
+            return cached[1], cached[2], cached[3]
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.nasdaq.com",
+            "Referer": "https://www.nasdaq.com/",
+        }
         iso_date: Optional[str] = None
+        src_code = "missing"
+        last_rep: Optional[str] = None
+
+        # 1. 優先查詢 Nasdaq 官方預告日曆
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                raw = resp.read().decode("utf-8", errors="ignore")
-            iso_date = self.parse_nasdaq_earnings_json(raw)
+            req1 = urllib.request.Request(f"https://api.nasdaq.com/api/analyst/{sym}/earnings-date", headers=headers)
+            with urllib.request.urlopen(req1, timeout=5) as resp:
+                raw1 = resp.read().decode("utf-8", errors="ignore")
+            iso_date = self.parse_nasdaq_earnings_json(raw1)
+            if iso_date:
+                src_code = "nasdaq"
         except Exception:
             iso_date = None
-        self._earnings_cache[sym] = (utc_day, iso_date)
-        return iso_date
+
+        # 2. 若尚未正式公告下次財報日，改查最近一次實際財報日做 91 天週期推算（ETF 會自然回傳 None）
+        if not iso_date:
+            try:
+                req2 = urllib.request.Request(f"https://api.nasdaq.com/api/company/{sym}/earnings-surprise", headers=headers)
+                with urllib.request.urlopen(req2, timeout=5) as resp:
+                    raw2 = resp.read().decode("utf-8", errors="ignore")
+                last_rep = self.parse_nasdaq_last_reported_json(raw2)
+                if last_rep:
+                    est = self.estimate_next_earnings_from_last(last_rep)
+                    if est:
+                        iso_date = est
+                        src_code = "estimated_cycle"
+            except Exception:
+                pass
+
+        self._earnings_cache[sym] = (utc_day, iso_date, src_code, last_rep)  # type: ignore[assignment]
+        return iso_date, src_code, last_rep
 
     def fetch_live_earnings_events(self, symbols: List[str]) -> List[CalendarEvent]:
-        """於聯網模式並發查詢目前持倉個股之 Nasdaq 公開財報日（僅回傳確實有公告／預估日者）。"""
+        """於聯網模式並發查詢目前持倉個股財報日（官方公告優先，未公告個股依前季財報日推算並誠實標註）。"""
         clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip() and "." not in s and "/" not in s})
         if not clean_syms:
             return []
-        results: Dict[str, Optional[str]] = {}
+        results: Dict[str, Tuple[Optional[str], str, Optional[str]]] = {}
         with ThreadPoolExecutor(max_workers=min(6, len(clean_syms))) as ex:
-            futs = {sym: ex.submit(self._fetch_nasdaq_earnings_date, sym) for sym in clean_syms}
+            futs = {sym: ex.submit(self._fetch_nasdaq_earnings_info, sym) for sym in clean_syms}
             for sym, fut in futs.items():
                 try:
                     results[sym] = fut.result()
                 except Exception:
-                    results[sym] = None
+                    results[sym] = (None, "missing", None)
         events: List[CalendarEvent] = []
         for sym in clean_syms:
-            ev_date = results.get(sym)
+            ev_date, src_code, last_rep = results.get(sym, (None, "missing", None))
             if not ev_date:
                 continue
-            events.append(
-                CalendarEvent(
-                    event_date=ev_date,
-                    title=f"{sym} 季度財報（Nasdaq 公開日曆）",
-                    category="公司財報",
-                    symbol=sym,
-                    expected_gap_atr_mult=4.0,
-                    impact_note=f"{sym} 財報公布前後隔夜波動常放大至 3~5x ATR（實際時點以公司官方 IR 公告為準）。",
-                    source="nasdaq",
+            if src_code == "estimated_cycle":
+                events.append(
+                    CalendarEvent(
+                        event_date=ev_date,
+                        title=f"{sym} 季度財報（依前季 {last_rep} 推算・非官方）",
+                        category="公司財報",
+                        symbol=sym,
+                        expected_gap_atr_mult=4.0,
+                        impact_note=f"因 {sym} 尚未正式公告下次財報日，依前季實際財報日 ({last_rep}) + 91 天週期推算（實際日期以公司官方 IR 為準）。",
+                        source="estimated_cycle",
+                    )
                 )
-            )
+            else:
+                events.append(
+                    CalendarEvent(
+                        event_date=ev_date,
+                        title=f"{sym} 季度財報（Nasdaq 公開日曆）",
+                        category="公司財報",
+                        symbol=sym,
+                        expected_gap_atr_mult=4.0,
+                        impact_note=f"{sym} 財報公布前後隔夜波動常放大至 3~5x ATR（實際時點以公司官方 IR 公告為準）。",
+                        source="nasdaq",
+                    )
+                )
         return events
 
     def get_upcoming_events(

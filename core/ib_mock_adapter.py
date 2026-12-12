@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
@@ -21,7 +23,137 @@ SCENARIO_DESCRIPTIONS: Dict[str, str] = {
     "scenario_a_balanced": "劇本 A【穩健跨幣別配置帳戶（模擬）】：零融資借款、流動性充裕 (Cushion ~84%)，適合展示「美股動態網格規劃」與「下單守門員試算」",
     "scenario_b_high_leverage": "劇本 B【高槓桿科技股集中帳戶（模擬）】：持倉集中高 Beta 標的且未設停損，Cushion 約 14.3%；適合展示「下單門檻攔截」與「壓力測試減倉試算」",
     "scenario_c_fx_carry": "劇本 C【借美元買美股之股匯雙殺帳戶（模擬）】：放台幣與日圓抵押卻借 -$92,000 負美元買美股，適合展示「外幣折價、融資利息拖累與換匯平帳」",
+    "custom_csv": "📂 CSV 匯入持倉帳本（模擬）：由使用者上傳之標準 CSV 或 IBKR Activity Statement 匯入，免開 TWS 即可套用自有持倉進行全套風控試算",
 }
+
+SAMPLE_PORTFOLIO_CSV: str = (
+    "symbol,quantity,avg_cost,market_price,stop_loss_price,currency\n"
+    "SPY,100,585.0,595.0,575.0,USD\n"
+    "NVDA,250,128.0,135.0,,USD\n"
+    "AAPL,120,225.0,232.0,218.0,USD\n"
+    "CASH,45000,1.0,1.0,,USD\n"
+    "CASH,300000,1.0,1.0,,TWD\n"
+)
+
+
+def _to_float_opt(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().replace(",", "").replace("$", "")
+    if not s or s in ("-", "--", "N/A", "nan", "None"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """解析標準持倉 CSV 或 IBKR Activity Statement CSV（純標準庫，無需 pandas）。
+
+    回傳：(positions_list, cash_list, detected_format_label)
+    """
+    clean_text = csv_text.lstrip("\ufeff").strip()
+    if not clean_text:
+        raise ValueError("CSV 內容為空，請確認檔案後重試。")
+
+    rows = list(csv.reader(io.StringIO(clean_text)))
+    if not rows:
+        raise ValueError("CSV 無任何資料列。")
+
+    # 1. 偵測是否為 IBKR Activity Statement 格式（含 Open Positions 區塊）
+    is_ibkr_stmt = any(len(r) >= 2 and r[0].strip() == "Open Positions" for r in rows)
+    if is_ibkr_stmt:
+        pos_headers: List[str] = []
+        cash_headers: List[str] = []
+        positions_out: List[Dict[str, Any]] = []
+        cash_out: List[Dict[str, Any]] = []
+        for r in rows:
+            if len(r) < 3:
+                continue
+            sec = r[0].strip()
+            kind = r[1].strip()
+            if sec == "Open Positions" and kind == "Header":
+                pos_headers = [c.strip().lower() for c in r]
+            elif sec == "Open Positions" and kind == "Data" and pos_headers:
+                rec = {pos_headers[i]: (r[i].strip() if i < len(r) else "") for i in range(len(pos_headers))}
+                # 跳過小計 / Total 列
+                disc = rec.get("datadiscriminator", "").lower()
+                if disc and disc != "summary":
+                    continue
+                sym = rec.get("symbol", "").upper()
+                qty = _to_float_opt(rec.get("quantity"))
+                if not sym or qty is None or abs(qty) < 1e-9:
+                    continue
+                cost_px = _to_float_opt(rec.get("cost price"))
+                close_px = _to_float_opt(rec.get("close price")) or cost_px
+                if cost_px is None:
+                    basis = _to_float_opt(rec.get("cost basis"))
+                    cost_px = abs(basis / qty) if (basis is not None and abs(qty) > 0) else (close_px or 0.0)
+                if close_px is None or close_px <= 0:
+                    close_px = cost_px
+                positions_out.append(
+                    {
+                        "symbol": sym,
+                        "quantity": qty,
+                        "avg_cost": float(cost_px or 0.0),
+                        "market_price": float(close_px or 0.0),
+                        "stop_loss_price": None,
+                        "currency": (rec.get("currency") or "USD").upper(),
+                    }
+                )
+            elif sec == "Cash Report" and kind == "Header":
+                cash_headers = [c.strip().lower() for c in r]
+            elif sec == "Cash Report" and kind == "Data" and cash_headers:
+                rec = {cash_headers[i]: (r[i].strip() if i < len(r) else "") for i in range(len(cash_headers))}
+                summary_lbl = rec.get("currency summary", "").lower()
+                ccy = (rec.get("currency") or "").upper()
+                if "ending cash" in summary_lbl and ccy and ccy != "BASE CURRENCY SUMMARY":
+                    bal = _to_float_opt(rec.get("total"))
+                    if bal is not None:
+                        cash_out.append({"currency": ccy, "cash_balance": bal})
+        if not positions_out:
+            raise ValueError("已偵測到 IBKR Activity Statement 格式，但未找到有效的 Open Positions 持倉列。")
+        return positions_out, cash_out, "IBKR Activity Statement"
+
+    # 2. 標準精簡 CSV 格式
+    reader = csv.DictReader(io.StringIO(clean_text))
+    if not reader.fieldnames:
+        raise ValueError("CSV 缺少欄位標題列（至少需包含 symbol 與 quantity）。")
+    positions_out = []
+    cash_out = []
+    for raw_row in reader:
+        norm = {str(k).strip().lower(): (v.strip() if isinstance(v, str) else v) for k, v in raw_row.items() if k}
+        sym = (norm.get("symbol") or norm.get("ticker") or norm.get("標的") or "").upper()
+        if not sym:
+            continue
+        qty = _to_float_opt(norm.get("quantity") or norm.get("qty") or norm.get("shares") or norm.get("股數") or norm.get("數量"))
+        if qty is None or abs(qty) < 1e-9:
+            continue
+        ccy = (norm.get("currency") or norm.get("幣別") or "USD").upper()
+        if sym in ("CASH", "現金"):
+            cash_out.append({"currency": ccy, "cash_balance": qty})
+            continue
+        avg_cost = _to_float_opt(norm.get("avg_cost") or norm.get("cost") or norm.get("cost_price") or norm.get("均價") or norm.get("成本"))
+        mkt_px = _to_float_opt(norm.get("market_price") or norm.get("price") or norm.get("close_price") or norm.get("現價"))
+        sl_px = _to_float_opt(norm.get("stop_loss_price") or norm.get("stop_loss") or norm.get("停損價"))
+        if avg_cost is None and mkt_px is not None:
+            avg_cost = mkt_px
+        if mkt_px is None and avg_cost is not None:
+            mkt_px = avg_cost
+        positions_out.append(
+            {
+                "symbol": sym,
+                "quantity": qty,
+                "avg_cost": float(avg_cost or 0.0),
+                "market_price": float(mkt_px or avg_cost or 0.0),
+                "stop_loss_price": sl_px if (sl_px is not None and sl_px > 0) else None,
+                "currency": ccy,
+            }
+        )
+    if not positions_out and not cash_out:
+        raise ValueError("未解析到任何有效持倉或現金列，請確認 CSV 包含 symbol 與 quantity 欄位。")
+    return positions_out, cash_out, "標準持倉 CSV"
 
 
 class MockIBAdapter(BrokerAdapter):
@@ -76,6 +208,86 @@ class MockIBAdapter(BrokerAdapter):
                 self._make_pos("AAPL", 100, 225.0, stop_loss=None),
                 self._make_pos("TLT", 180, 93.8, stop_loss=89.0),
             ]
+            self.account_id = "DU8829401 (模擬帳本)"
+
+    def load_csv_portfolio(self, csv_text: str, default_usd_cash: float = 50_000.0) -> Dict[str, Any]:
+        """從標準 CSV 或 IBKR Activity Statement 載入自有持倉與現金餘額至模擬帳本。"""
+        parsed_pos, parsed_cash, fmt_label = parse_portfolio_csv(csv_text)
+        self.scenario_key = "custom_csv"
+        self.account_id = "DU8829401 (CSV 匯入帳本)"
+        self.positions = []
+        self.currencies = []
+
+        # 預設常見幣別示範匯率（僅用於 CSV 匯入之非美元現金折算，若為其他幣別則不捏造）
+        _fx_ref = {
+            "USD": (1.0, 0.0, 0.063, 0.043),
+            "TWD": (0.0308, 0.05, 0.035, 0.012),
+            "JPY": (0.00658, 0.05, 0.018, 0.002),
+            "EUR": (1.058, 0.03, 0.048, 0.028),
+            "GBP": (1.27, 0.03, 0.055, 0.035),
+            "HKD": (0.1285, 0.04, 0.052, 0.025),
+        }
+
+        if parsed_cash:
+            for c_item in parsed_cash:
+                ccy = str(c_item["currency"]).upper()
+                bal = float(c_item["cash_balance"])
+                if ccy in _fx_ref:
+                    rate, hc, b_apr, c_apr = _fx_ref[ccy]
+                    self.currencies.append(
+                        CurrencyBalance(
+                            currency=ccy,
+                            cash_balance=bal,
+                            fx_rate_to_usd=rate,
+                            collateral_haircut=hc,
+                            borrow_apr=b_apr,
+                            credit_apr=c_apr,
+                            param_source="custom" if ccy == "USD" else "demo",
+                        )
+                    )
+                else:
+                    self.currencies.append(
+                        CurrencyBalance(
+                            currency=ccy,
+                            cash_balance=bal,
+                            fx_rate_to_usd=None,
+                            collateral_haircut=None,
+                            borrow_apr=None,
+                            credit_apr=None,
+                            param_source="missing",
+                        )
+                    )
+        else:
+            self.currencies = [
+                CurrencyBalance(
+                    currency="USD",
+                    cash_balance=float(default_usd_cash),
+                    fx_rate_to_usd=1.0,
+                    collateral_haircut=0.0,
+                    borrow_apr=0.063,
+                    credit_apr=0.043,
+                    param_source="custom",
+                )
+            ]
+
+        for item in parsed_pos:
+            sym = str(item["symbol"]).upper()
+            qty = float(item["quantity"])
+            avg_cost = float(item["avg_cost"])
+            mkt_px = float(item["market_price"]) if item.get("market_price") else avg_cost
+            sl = item.get("stop_loss_price")
+            pos = self._make_pos(sym, qty, avg_cost, stop_loss=sl, fallback_price=mkt_px if mkt_px > 0 else avg_cost)
+            # 若表外標的尚無報價，保留 CSV 提供之現價
+            if mkt_px > 0 and pos.market_price <= 0:
+                pos.market_price = mkt_px
+            self.positions.append(pos)
+
+        return {
+            "format": fmt_label,
+            "positions_count": len(self.positions),
+            "currencies_count": len(self.currencies),
+            "symbols": [p.symbol for p in self.positions],
+        }
 
     def _make_pos(self, symbol: str, qty: float, avg_cost: float, stop_loss: Optional[float], fallback_price: Optional[float] = None) -> Position:
         prof = self.market_data.get_profile(symbol)

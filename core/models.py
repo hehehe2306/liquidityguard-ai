@@ -15,6 +15,7 @@ SOURCE_LABELS: Dict[str, str] = {
     "nyfed": "紐約聯準會官方",
     "fred": "FRED 官方",
     "nasdaq": "Nasdaq 即時財報日曆",
+    "estimated_cycle": "前季週期推算（非官方）",
     "schedule_ref": "官方排程參考",
     "demo": "示範資料",
     "custom": "自訂",

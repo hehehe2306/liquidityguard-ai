@@ -626,3 +626,100 @@ def test_calendar_official_dates_and_live_nasdaq_earnings() -> None:
     assert compute_taipei_time_label("2026-12-18", "11:30-12:30", "Asia/Tokyo") == "當日約 10:30~11:30"
     assert "05:00 後" in compute_taipei_time_label("2027-01-28", "after_hours", "America/New_York")
     assert "未公布時段" in compute_taipei_time_label("2027-01-27", None, "America/New_York", "公司財報")
+
+
+# ======================================================================
+# 改進 ①：CSV 持倉匯入（標準 CSV 與 IBKR Activity Statement 自動偵測）
+# ======================================================================
+def test_csv_portfolio_import_standard_and_ibkr_statement() -> None:
+    from core.ib_mock_adapter import MockIBAdapter, SAMPLE_PORTFOLIO_CSV, parse_portfolio_csv
+
+    # 1. 標準範本 CSV 匯入
+    md = MarketDataProvider(data_mode="demo")
+    broker = MockIBAdapter(md, "scenario_a_balanced")
+    info = broker.load_csv_portfolio(SAMPLE_PORTFOLIO_CSV)
+    assert info["format"] == "標準持倉 CSV"
+    assert info["positions_count"] == 3
+    assert info["currencies_count"] == 2
+    assert broker.scenario_key == "custom_csv"
+    syms = {p.symbol for p in broker.get_positions()}
+    assert syms == {"SPY", "NVDA", "AAPL"}
+    assert broker.get_account_summary().unprotected_positions_count == 1  # NVDA 未設停損
+
+    # 2. IBKR Activity Statement 格式自動偵測
+    ibkr_csv = (
+        "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value\n"
+        "Open Positions,Data,Summary,Stocks,USD,MSFT,50,1,410.0,20500,425.0,21250\n"
+        "Open Positions,Data,Summary,Stocks,USD,NVDA,100,1,120.0,12000,132.0,13200\n"
+        "Open Positions,Total,,Stocks,USD,,,,,,34450\n"
+        "Cash Report,Header,Currency Summary,Currency,Total\n"
+        "Cash Report,Data,Ending Cash,USD,25000\n"
+    )
+    pos_list, cash_list, fmt = parse_portfolio_csv(ibkr_csv)
+    assert fmt == "IBKR Activity Statement"
+    assert len(pos_list) == 2 and {p["symbol"] for p in pos_list} == {"MSFT", "NVDA"}
+    assert len(cash_list) == 1 and cash_list[0]["currency"] == "USD" and cash_list[0]["cash_balance"] == 25_000.0
+
+
+# ======================================================================
+# 改進 ②：未公告財報日之個股自動依前季實際財報日 +91 天推算（ETF 不虛構）
+# ======================================================================
+def test_historical_cycle_earnings_estimation_fallback() -> None:
+    from datetime import date as _d
+    from core.macro_context import MacroContextProvider
+
+    raw_nvda = '{"data":{"earningsSurpriseTable":{"rows":[{"dateReported":"11/17/2026"},{"dateReported":"8/26/2026"}]}}}'
+    last_rep = MacroContextProvider.parse_nasdaq_last_reported_json(raw_nvda)
+    assert last_rep == "2026-11-17"
+    est_next = MacroContextProvider.estimate_next_earnings_from_last(last_rep, ref_today=_d(2026, 12, 12))
+    assert est_next == "2027-02-16"  # 11/17 + 91 天 = 2/16 (週二)
+
+    # ETF 回傳空列表 -> None，絕不虛構財報日
+    assert MacroContextProvider.parse_nasdaq_last_reported_json('{"data":{"earningsSurpriseTable":{"rows":[]}}}') is None
+
+    # 聯網模式整合：estimated_cycle 標註非官方來源
+    mp = MacroContextProvider()
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    mp._earnings_cache["NVDA"] = (today_utc, "2027-02-16", "estimated_cycle", "2026-11-17")  # type: ignore[assignment]
+    evs = mp.get_upcoming_events(held_symbols=["NVDA"], days_ahead=90, today=_d(2026, 12, 12), data_mode="live")
+    nvda_ev = next((e for e in evs if e.symbol == "NVDA"), None)
+    assert nvda_ev is not None
+    assert nvda_ev.source == "estimated_cycle"
+    assert "推算・非官方" in nvda_ev.title
+
+
+# ======================================================================
+# 改進 ③：盤中自動巡檢警示評估、訊息格式化與推播防呆驗證
+# ======================================================================
+def test_intraday_alert_monitor_rules_and_formatting() -> None:
+    from datetime import date as _d
+    from core.alert_monitor import (
+        AlertConfig,
+        evaluate_account_alerts,
+        format_alert_message,
+        send_alert_notification,
+    )
+    from core.macro_context import MacroContextProvider
+
+    md = MarketDataProvider(data_mode="demo")
+    broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
+    summary = broker_b.get_account_summary()
+    positions = broker_b.get_positions()
+    mp = MacroContextProvider()
+    evs = mp.get_upcoming_events(held_symbols=["NVDA", "TSLA"], days_ahead=14, today=_d(2026, 12, 9), data_mode="demo")
+
+    cfg = AlertConfig(cushion_warn_pct=15.0, cushion_crit_pct=10.0, warn_unprotected_positions=True, upcoming_event_days=3)
+    alerts = evaluate_account_alerts(summary, positions, evs, cfg)
+    codes = {a.code for a in alerts}
+    assert "CUSHION_WARN" in codes or "CUSHION_CRIT" in codes
+    assert "UNPROTECTED_POS" in codes
+    assert "IMMINENT_EVENT" in codes
+
+    msg = format_alert_message(summary, alerts)
+    assert "LiquidityGuard AI 盤中巡檢" in msg and "台北" in msg
+
+    # 未設定管道或無效網址時安全回傳 False，不拋例外
+    ok_none, _ = send_alert_notification(AlertConfig(channel="none"), msg)
+    assert ok_none is False
+    ok_bad, _ = send_alert_notification(AlertConfig(channel="webhook", webhook_url="not-a-url"), msg)
+    assert ok_bad is False

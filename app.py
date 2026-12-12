@@ -15,12 +15,13 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.09.v7"
+APP_SCHEMA_VERSION = "2026.12.12.v8"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
     "core.market_data",
     "core.macro_context",
+    "core.alert_monitor",
     "core.ib_mock_adapter",
     "core.ib_live_adapter",
     "core.risk_engine",
@@ -46,10 +47,16 @@ from agent.copilot import (
     SUPPORTED_GEMINI_MODELS,
     check_provider_models,
 )
+from core.alert_monitor import (
+    AlertConfig,
+    evaluate_account_alerts,
+    format_alert_message,
+    send_alert_notification,
+)
 from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
 from core.ib_live_adapter import LiveIBAdapter
-from core.ib_mock_adapter import MockIBAdapter, SCENARIO_DESCRIPTIONS
+from core.ib_mock_adapter import MockIBAdapter, SAMPLE_PORTFOLIO_CSV, SCENARIO_DESCRIPTIONS
 from core.macro_context import HISTORICAL_MACRO_EVENTS, MacroContextProvider
 from core.market_data import DEFAULT_ASSET_CATALOG, MarketDataProvider
 from core.models import OrderProposal, OrderSide, OrderType, RiskVerdict, source_label
@@ -330,9 +337,42 @@ with st.sidebar:
             st.session_state.gemini_prev_id = None
             st.rerun()
         if st.button("🔄 重置此模擬劇本", width="stretch"):
-            st.session_state.mock_broker.load_scenario(selected_scen)
+            scen_to_reset = "scenario_a_balanced" if selected_scen == "custom_csv" else selected_scen
+            st.session_state.mock_broker.load_scenario(scen_to_reset)
             st.session_state.pending_orders = []
             st.rerun()
+
+        with st.expander("📂 匯入自有持倉 CSV（支援 IBKR 報表）", expanded=False):
+            st.caption("免開 TWS 即可上傳標準 CSV 或 IBKR Activity Statement（`Open Positions`），自動載入持倉與現金。")
+            st.download_button(
+                "📥 下載標準 CSV 範本",
+                data=SAMPLE_PORTFOLIO_CSV.encode("utf-8-sig"),
+                file_name="liquidityguard_portfolio_template.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+            uploaded_csv = st.file_uploader("選擇持倉 CSV 檔案", type=["csv"], key="portfolio_csv_uploader")
+            csv_default_usd = st.number_input(
+                "預設美元現金（若 CSV 無現金列時採用）",
+                value=50_000.0,
+                step=5_000.0,
+                key="csv_default_usd",
+            )
+            if uploaded_csv is not None and st.button("📤 套用 CSV 持倉至戰情室", type="primary", width="stretch"):
+                try:
+                    raw_csv_text = uploaded_csv.getvalue().decode("utf-8-sig", errors="replace")
+                    imp_info = st.session_state.mock_broker.load_csv_portfolio(
+                        raw_csv_text, default_usd_cash=float(csv_default_usd)
+                    )
+                    st.session_state.pending_orders = []
+                    st.session_state.gemini_prev_id = None
+                    st.toast(
+                        f"已載入 {imp_info['format']}：{imp_info['positions_count']} 檔持倉、{imp_info['currencies_count']} 種幣別現金",
+                        icon="📂",
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"CSV 解析失敗：{exc}")
     else:
         ib_host = st.text_input("TWS / Gateway Host", value=st.session_state.live_broker.host)
         c_p1, c_p2 = st.columns(2)
@@ -512,6 +552,72 @@ positions = broker.get_positions()
 currencies = broker.get_currency_balances()
 
 with st.sidebar:
+    st.divider()
+    st.markdown("### 4️⃣ 盤中巡檢與推播提醒")
+    if "alert_config" not in st.session_state:
+        st.session_state.alert_config = AlertConfig()
+    alert_cfg: AlertConfig = st.session_state.alert_config
+    _sb_held_stk = [p.symbol for p in positions if p.asset_class.value == "STK"]
+    _sb_macro_provider: MacroContextProvider = st.session_state.macro_provider
+    _sb_evs = _sb_macro_provider.get_upcoming_events(
+        held_symbols=_sb_held_stk,
+        days_ahead=max(1, int(alert_cfg.upcoming_event_days)),
+        data_mode=market_data.data_mode,
+    )
+    active_alerts = evaluate_account_alerts(summary, positions, _sb_evs, alert_cfg)
+    if any(a.severity == "CRITICAL" for a in active_alerts):
+        st.error(f"🔴 巡檢觸發 {len(active_alerts)} 項警示（含危急水位）")
+    elif active_alerts:
+        st.warning(f"🟡 巡檢觸發 {len(active_alerts)} 項警戒提醒")
+    else:
+        st.success("🟢 目前水位、停損與近期事件巡檢正常")
+
+    with st.expander("🔔 推播管道設定、預覽與背景排程", expanded=False):
+        a_warn = st.number_input("Cushion 警戒線 (%)", min_value=5.0, max_value=40.0, value=float(alert_cfg.cushion_warn_pct), step=1.0, key="al_warn_pct")
+        a_unp = st.checkbox("偵測到未設停損持倉時提醒", value=bool(alert_cfg.warn_unprotected_positions), key="al_unp_chk")
+        a_days = st.slider("高波動事件提前預警天數", min_value=1, max_value=14, value=int(alert_cfg.upcoming_event_days), key="al_ev_days")
+        ch_opts = ["none", "webhook", "telegram"]
+        a_ch = st.selectbox(
+            "推播通知管道",
+            options=ch_opts,
+            index=ch_opts.index(alert_cfg.channel) if alert_cfg.channel in ch_opts else 0,
+            format_func=lambda c: {
+                "none": "僅於畫面顯示（不外送）",
+                "webhook": "Discord / Slack / 自訂 Webhook",
+                "telegram": "Telegram Bot API",
+            }[c],
+            key="al_ch_sel",
+        )
+        a_wh = alert_cfg.webhook_url
+        a_tg_tok = alert_cfg.telegram_bot_token
+        a_tg_cid = alert_cfg.telegram_chat_id
+        if a_ch == "webhook":
+            a_wh = st.text_input("Webhook URL", value=alert_cfg.webhook_url, placeholder="https://discord.com/api/webhooks/...", type="password", key="al_wh_url")
+        elif a_ch == "telegram":
+            a_tg_tok = st.text_input("Telegram Bot Token", value=alert_cfg.telegram_bot_token, type="password", key="al_tg_tok")
+            a_tg_cid = st.text_input("Telegram Chat ID", value=alert_cfg.telegram_chat_id, key="al_tg_cid")
+
+        st.session_state.alert_config = AlertConfig(
+            cushion_warn_pct=float(a_warn),
+            cushion_crit_pct=min(10.0, float(a_warn)),
+            warn_unprotected_positions=bool(a_unp),
+            upcoming_event_days=int(a_days),
+            channel=a_ch,
+            webhook_url=a_wh,
+            telegram_bot_token=a_tg_tok,
+            telegram_chat_id=a_tg_cid,
+        )
+        preview_msg = format_alert_message(summary, active_alerts)
+        st.text_area("巡檢訊息預覽", value=preview_msg, height=130, disabled=True)
+        if st.button("📨 立即發送測試推播", width="stretch", key="send_test_alert_btn"):
+            ok_push, push_msg = send_alert_notification(st.session_state.alert_config, preview_msg)
+            if ok_push:
+                st.success(push_msg)
+            else:
+                st.warning(push_msg)
+        st.caption("💻 本機背景每分鐘自動巡檢指令：")
+        st.code("python -m core.alert_monitor --mode tws --port 7497 --interval 60", language="bash")
+
     with st.expander("📋 目前假設值與規則依據清單"):
         st.markdown(
             f"- **資料模式**：`{source_label(market_data.data_mode)}`（自訂標的 `{len(market_data.custom_profiles)}` 檔）\n"
@@ -1495,12 +1601,13 @@ with tab_stress:
         if unannounced_syms:
             st.caption(
                 f"📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
-                f"個股財報即時查詢 Nasdaq 公開 API。目前持倉中尚未有公告日或屬 ETF 者：`{', '.join(unannounced_syms)}`（不予虛構，可於下方手動新增）。"
+                f"個股財報優先查詢 Nasdaq 公開日曆，未正式公告之個股自動依前季實際財報日 +91 天推算並標註「非官方」。"
+                f"無季報（如 ETF）或查詢無資料者：`{', '.join(unannounced_syms)}`。"
             )
         else:
             st.caption(
                 "📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
-                "個股財報已即時查詢 Nasdaq 公開 API。"
+                "個股財報已即時查詢 Nasdaq 公開日曆（未正式公告者自動依前季實際財報日推算並標註「非官方」）。"
             )
     else:
         st.caption(
