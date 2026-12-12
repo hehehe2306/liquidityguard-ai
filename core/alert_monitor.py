@@ -20,10 +20,53 @@ import urllib.request
 
 from pydantic import BaseModel, Field
 
-from core.macro_context import CalendarEvent, MacroContextProvider
+from core.macro_context import CalendarEvent, MacroContextProvider, _us_eastern_tz
 from core.models import AccountSummary, Position
 
 _TAIPEI_TZ = timezone(timedelta(hours=8))
+
+
+def is_us_market_open(
+    now_utc: Optional[datetime] = None,
+    session_mode: str = "rth",
+) -> Tuple[bool, str]:
+    """判斷目前是否處於美股開盤時段（自動考量美東冬／夏令時差）。
+
+    session_mode:
+      - "rth": 美股正規盤（美東週一～週五 09:30–16:00）
+      - "23x5": 美股 23/5 全時段（美東週日 21:00 ～ 週五 20:00，扣除每日 20:00–21:00 系統維護）
+      - "always": 不限時段（全天候）
+    """
+    mode = (session_mode or "rth").strip().lower()
+    if mode == "always":
+        return True, "全天候推播模式（不限開盤時段）"
+
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    et_tz = _us_eastern_tz(ref_utc.date())
+    et_now = ref_utc.astimezone(et_tz)
+    wd = et_now.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    hm = et_now.hour * 60 + et_now.minute
+    et_str = et_now.strftime("%Y-%m-%d %H:%M ET")
+
+    if mode == "23x5":
+        # 週六全日休市；週五 20:00 ET 後休市；週日 21:00 ET 前休市
+        if wd == 5:
+            return False, f"目前為美股週末休市（{et_str}），暫停自動推播。"
+        if wd == 4 and hm >= 20 * 60:
+            return False, f"目前為美股週末休市（{et_str}），暫停自動推播。"
+        if wd == 6 and hm < 21 * 60:
+            return False, f"目前為美股週末休市（{et_str}，週日 21:00 ET 開夜盤），暫停自動推播。"
+        # 週一～週四 20:00–21:00 ET 每日系統維護休市 1 小時
+        if wd in (0, 1, 2, 3) and (20 * 60 <= hm < 21 * 60):
+            return False, f"目前為美股 23/5 每日系統維護時段 20:00–21:00 ET（{et_str}），暫停自動推播。"
+        return True, f"美股 23/5 交易時段進行中（{et_str}）"
+
+    # 預設 rth：美東週一～週五 09:30–16:00
+    if wd <= 4 and (9 * 60 + 30 <= hm < 16 * 60):
+        return True, f"美股正規盤開盤中（{et_str}）"
+    return False, f"目前非美股正規盤時段（{et_str}；開盤為美東週一～五 09:30–16:00），暫停自動推播。"
 
 
 class AlertItem(BaseModel):
@@ -43,6 +86,8 @@ class AlertConfig(BaseModel):
     warn_unprotected_positions: bool = Field(True)
     upcoming_event_days: int = Field(3, ge=0, le=30)
     channel: str = Field("none", description="none / webhook / telegram")
+    market_hours_only: bool = Field(True, description="僅於美股開盤時段才自動發送推播")
+    session_mode: str = Field("rth", description="rth=美股正規盤 / 23x5=美股23/5全時段 / always=全天候")
     webhook_url: str = Field("", description="Discord / Slack / 自訂 JSON Webhook URL")
     telegram_bot_token: str = Field("", description="Telegram Bot Token")
     telegram_chat_id: str = Field("", description="Telegram Chat ID")
@@ -140,11 +185,25 @@ def format_alert_message(summary: AccountSummary, alerts: List[AlertItem]) -> st
     return "\n".join(lines)
 
 
-def send_alert_notification(config: AlertConfig, message: str) -> Tuple[bool, str]:
-    """透過純標準庫將巡檢訊息送至 Webhook (Discord/Slack/自訂) 或 Telegram Bot。"""
+def send_alert_notification(
+    config: AlertConfig,
+    message: str,
+    *,
+    force_test: bool = False,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[bool, str]:
+    """透過純標準庫將巡檢訊息送至 Webhook (Discord/Slack/自訂) 或 Telegram Bot。
+
+    預設僅於美股開盤時段（依 config.session_mode）才推播；手動按測試按鈕可傳 force_test=True。
+    """
     ch = (config.channel or "none").strip().lower()
     if ch == "none":
         return False, "尚未選擇推播管道（目前為僅畫面顯示）。"
+
+    if (not force_test) and config.market_hours_only:
+        is_open, reason = is_us_market_open(now_utc=now_utc, session_mode=config.session_mode)
+        if not is_open:
+            return False, reason
 
     if ch == "webhook":
         url = config.webhook_url.strip()
@@ -187,6 +246,11 @@ def send_alert_notification(config: AlertConfig, message: str) -> Tuple[bool, st
 
 
 def _run_cli() -> None:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="LiquidityGuard AI 盤中背景巡檢與推播排程器")
     parser.add_argument("--mode", choices=["mock", "tws"], default="mock", help="mock=內建模擬帳本, tws=連線本機 IBKR TWS")
     parser.add_argument("--scenario", default="scenario_b_high_leverage", help="模擬劇本代號（僅 mock 模式）")
@@ -194,6 +258,13 @@ def _run_cli() -> None:
     parser.add_argument("--port", type=int, default=7497, help="TWS Port (Paper=7497)")
     parser.add_argument("--client-id", type=int, default=28, help="TWS Client ID")
     parser.add_argument("--interval", type=int, default=60, help="巡檢間隔秒數（預設 60 秒）")
+    parser.add_argument(
+        "--session",
+        choices=["rth", "23x5", "always"],
+        default="rth",
+        help="推播時段：rth=僅美股正規盤(預設)、23x5=美股23/5全時段、always=全天候",
+    )
+    parser.add_argument("--force", action="store_true", help="忽略休市限制強制發送（僅供手動測試）")
     parser.add_argument("--once", action="store_true", help="僅巡檢一次即結束")
     parser.add_argument("--webhook", default=os.getenv("LG_WEBHOOK_URL", ""), help="Discord / Slack / 自訂 Webhook URL")
     parser.add_argument("--tg-token", default=os.getenv("LG_TELEGRAM_BOT_TOKEN", ""), help="Telegram Bot Token")
@@ -217,6 +288,8 @@ def _run_cli() -> None:
     channel = "webhook" if args.webhook else ("telegram" if (args.tg_token and args.tg_chat_id) else "none")
     cfg = AlertConfig(
         channel=channel,
+        market_hours_only=(args.session != "always"),
+        session_mode=args.session,
         webhook_url=args.webhook,
         telegram_bot_token=args.tg_token,
         telegram_chat_id=args.tg_chat_id,
@@ -224,6 +297,15 @@ def _run_cli() -> None:
 
     try:
         while True:
+            is_open, session_note = is_us_market_open(session_mode=args.session)
+            if (not is_open) and (not args.force):
+                now_tpe = datetime.now(_TAIPEI_TZ).strftime("%Y-%m-%d %H:%M 台北")
+                print(f"[{now_tpe}] ⏸️ 休市中・暫停推播：{session_note}", flush=True)
+                if args.once:
+                    break
+                time.sleep(max(10, args.interval))
+                continue
+
             summary = broker.get_account_summary()
             positions = broker.get_positions()
             held = [p.symbol for p in positions if p.asset_class.value == "STK"]
@@ -232,7 +314,7 @@ def _run_cli() -> None:
             msg_text = format_alert_message(summary, alerts)
             print(msg_text, flush=True)
             if alerts and cfg.channel != "none":
-                sent, info = send_alert_notification(cfg, msg_text)
+                sent, info = send_alert_notification(cfg, msg_text, force_test=args.force)
                 print(f"-> 推播結果：{info} (ok={sent})", flush=True)
             if args.once:
                 break

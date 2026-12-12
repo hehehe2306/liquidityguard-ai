@@ -719,7 +719,33 @@ def test_intraday_alert_monitor_rules_and_formatting() -> None:
     assert "LiquidityGuard AI 盤中巡檢" in msg and "台北" in msg
 
     # 未設定管道或無效網址時安全回傳 False，不拋例外
-    ok_none, _ = send_alert_notification(AlertConfig(channel="none"), msg)
+    ok_none, _ = send_alert_notification(AlertConfig(channel="none"), msg, force_test=True)
     assert ok_none is False
-    ok_bad, _ = send_alert_notification(AlertConfig(channel="webhook", webhook_url="not-a-url"), msg)
+    ok_bad, _ = send_alert_notification(AlertConfig(channel="webhook", webhook_url="not-a-url"), msg, force_test=True)
     assert ok_bad is False
+
+    # 開盤時段閘門驗證（RTH 正規盤、23/5 夜盤與週末休市靜音）
+    from core.alert_monitor import is_us_market_open
+
+    # 美東 2026-12-10 (週四) 10:00 EST = 15:00 UTC -> 正規盤開盤中
+    thu_open = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)
+    assert is_us_market_open(thu_open, "rth")[0] is True
+    # 美東 2026-12-12 (週六) 10:00 EST = 15:00 UTC -> 週末休市
+    sat_closed = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+    assert is_us_market_open(sat_closed, "rth")[0] is False
+    assert is_us_market_open(sat_closed, "23x5")[0] is False
+    # 美東 2026-12-13 (週日) 21:30 EST = 2026-12-14 02:30 UTC -> 23/5 夜盤開盤、但非正規盤
+    sun_night = datetime(2026, 12, 14, 2, 30, tzinfo=timezone.utc)
+    assert is_us_market_open(sun_night, "rth")[0] is False
+    assert is_us_market_open(sun_night, "23x5")[0] is True
+    # 美東 2026-12-14 (週一) 20:30 EST = 2026-12-15 01:30 UTC -> 23/5 每日維護休市 1 小時
+    mon_maint = datetime(2026, 12, 15, 1, 30, tzinfo=timezone.utc)
+    assert is_us_market_open(mon_maint, "23x5")[0] is False
+    # 休市時自動推播必須被擋下（即使 URL 有效）
+    ok_closed, reason_closed = send_alert_notification(
+        AlertConfig(channel="webhook", webhook_url="https://example.com/hook", market_hours_only=True, session_mode="rth"),
+        msg,
+        force_test=False,
+        now_utc=sat_closed,
+    )
+    assert ok_closed is False and "暫停" in reason_closed

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.12.v8"
+APP_SCHEMA_VERSION = "2026.12.12.v9"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -51,6 +51,7 @@ from core.alert_monitor import (
     AlertConfig,
     evaluate_account_alerts,
     format_alert_message,
+    is_us_market_open,
     send_alert_notification,
 )
 from core.fx_manager import FxLiquidityManager
@@ -573,6 +574,25 @@ with st.sidebar:
         st.success("🟢 目前水位、停損與近期事件巡檢正常")
 
     with st.expander("🔔 推播管道設定、預覽與背景排程", expanded=False):
+        sess_opts = ["rth", "23x5", "always"]
+        cur_sess = getattr(alert_cfg, "session_mode", "rth")
+        a_sess = st.selectbox(
+            "推播生效時段（休市自動靜音）",
+            options=sess_opts,
+            index=sess_opts.index(cur_sess) if cur_sess in sess_opts else 0,
+            format_func=lambda s: {
+                "rth": "🔔 僅美股正規盤 (美東 09:30–16:00)",
+                "23x5": "🌙 美股 23/5 全時段 (含夜盤・排除維護)",
+                "always": "⚡ 全天候不限時段",
+            }[s],
+            key="al_sess_sel",
+        )
+        mkt_open_now, mkt_status_txt = is_us_market_open(session_mode=a_sess)
+        if mkt_open_now:
+            st.caption(f"🟢 {mkt_status_txt}")
+        else:
+            st.caption(f"⏸️ {mkt_status_txt}")
+
         a_warn = st.number_input("Cushion 警戒線 (%)", min_value=5.0, max_value=40.0, value=float(alert_cfg.cushion_warn_pct), step=1.0, key="al_warn_pct")
         a_unp = st.checkbox("偵測到未設停損持倉時提醒", value=bool(alert_cfg.warn_unprotected_positions), key="al_unp_chk")
         a_days = st.slider("高波動事件提前預警天數", min_value=1, max_value=14, value=int(alert_cfg.upcoming_event_days), key="al_ev_days")
@@ -603,20 +623,22 @@ with st.sidebar:
             warn_unprotected_positions=bool(a_unp),
             upcoming_event_days=int(a_days),
             channel=a_ch,
+            market_hours_only=(a_sess != "always"),
+            session_mode=a_sess,
             webhook_url=a_wh,
             telegram_bot_token=a_tg_tok,
             telegram_chat_id=a_tg_cid,
         )
         preview_msg = format_alert_message(summary, active_alerts)
         st.text_area("巡檢訊息預覽", value=preview_msg, height=130, disabled=True)
-        if st.button("📨 立即發送測試推播", width="stretch", key="send_test_alert_btn"):
-            ok_push, push_msg = send_alert_notification(st.session_state.alert_config, preview_msg)
+        if st.button("📨 立即發送測試推播（忽略休市限制）", width="stretch", key="send_test_alert_btn"):
+            ok_push, push_msg = send_alert_notification(st.session_state.alert_config, preview_msg, force_test=True)
             if ok_push:
                 st.success(push_msg)
             else:
                 st.warning(push_msg)
-        st.caption("💻 本機背景每分鐘自動巡檢指令：")
-        st.code("python -m core.alert_monitor --mode tws --port 7497 --interval 60", language="bash")
+        st.caption("💻 本機背景自動巡檢指令（預設僅開盤時推播）：")
+        st.code(f"python -m core.alert_monitor --mode tws --port 7497 --interval 60 --session {a_sess}", language="bash")
 
     with st.expander("📋 目前假設值與規則依據清單"):
         st.markdown(
