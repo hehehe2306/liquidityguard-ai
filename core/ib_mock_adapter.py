@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.broker_base import BrokerAdapter, is_paper_account_id, is_real_trading_blocked
@@ -85,21 +86,53 @@ def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
                 qty = _to_float_opt(rec.get("quantity"))
                 if not sym or qty is None or abs(qty) < 1e-9:
                     continue
-                cost_px = _to_float_opt(rec.get("cost price"))
-                close_px = _to_float_opt(rec.get("close price")) or cost_px
-                if cost_px is None:
-                    basis = _to_float_opt(rec.get("cost basis"))
-                    cost_px = abs(basis / qty) if (basis is not None and abs(qty) > 0) else (close_px or 0.0)
-                if close_px is None or close_px <= 0:
-                    close_px = cost_px
+                asset_cat = (rec.get("asset category") or rec.get("asset_class") or "").strip().lower()
+                mult_raw = _to_float_opt(rec.get("multiplier") or rec.get("mult"))
+                raw_cost_px = _to_float_opt(rec.get("cost price"))
+                raw_close_px = _to_float_opt(rec.get("close price"))
+                raw_val = _to_float_opt(rec.get("value") or rec.get("market value"))
+                is_opt_sym = bool(
+                    re.search(r"(?:\d{6}[CP]\d{8}|\b\d{1,2}[A-Z]{3}\d{2}\s+\d+(?:\.\d+)?\s+[CP]\b)", sym)
+                )
+                if mult_raw is not None and mult_raw > 0:
+                    mult = float(mult_raw)
+                elif "opt" in asset_cat or is_opt_sym:
+                    mult = 100.0
+                elif (
+                    raw_val is not None
+                    and raw_close_px is not None
+                    and abs(qty * raw_close_px) > 1e-9
+                    and 99.0 <= (abs(raw_val) / abs(qty * raw_close_px)) <= 101.0
+                ):
+                    mult = 100.0
+                else:
+                    mult = 1.0
+
+                basis = _to_float_opt(rec.get("cost basis"))
+                cost_missing = raw_cost_px is None and basis is None
+                price_provided = raw_close_px is not None and raw_close_px > 0
+
+                cost_unit: Optional[float]
+                if raw_cost_px is not None:
+                    cost_unit = raw_cost_px * mult
+                elif basis is not None and abs(qty) > 0:
+                    # IBKR Cost Basis 已含合約乘數（例如 2 口 × 100 × $5.5 = $1,100 -> 每口 $550）
+                    cost_unit = abs(basis / qty)
+                else:
+                    cost_unit = (raw_close_px * mult) if raw_close_px is not None else None
+
+                close_unit: Optional[float] = (raw_close_px * mult) if (raw_close_px is not None and raw_close_px > 0) else cost_unit
                 positions_out.append(
                     {
                         "symbol": sym,
                         "quantity": qty,
-                        "avg_cost": float(cost_px or 0.0),
-                        "market_price": float(close_px or 0.0),
+                        "avg_cost": float(cost_unit or 0.0),
+                        "market_price": float(close_unit or 0.0),
                         "stop_loss_price": None,
                         "currency": (rec.get("currency") or "USD").upper(),
+                        "multiplier": mult,
+                        "cost_missing": cost_missing,
+                        "price_provided": price_provided,
                     }
                 )
             elif sec == "Cash Report" and kind == "Header":
@@ -164,8 +197,21 @@ def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
             or norm.get("stop loss")
             or norm.get("停損價")
         )
+        asset_cat_std = (norm.get("asset_class") or norm.get("asset category") or norm.get("類型") or "").strip().lower()
+        mult_std_raw = _to_float_opt(norm.get("multiplier") or norm.get("mult") or norm.get("乘數"))
+        is_opt_std = "opt" in asset_cat_std or bool(
+            re.search(r"(?:\d{6}[CP]\d{8}|\b\d{1,2}[A-Z]{3}\d{2}\s+\d+(?:\.\d+)?\s+[CP]\b)", sym)
+        )
+        mult_std = float(mult_std_raw) if (mult_std_raw is not None and mult_std_raw > 0) else (100.0 if is_opt_std else 1.0)
+
         cost_missing = avg_cost is None
         price_provided = mkt_px is not None and mkt_px > 0
+        if avg_cost is not None:
+            avg_cost = avg_cost * mult_std
+        if mkt_px is not None:
+            mkt_px = mkt_px * mult_std
+        if sl_px is not None and mult_std > 1.0:
+            sl_px = sl_px * mult_std
         if avg_cost is None and mkt_px is not None:
             avg_cost = mkt_px
         if mkt_px is None and avg_cost is not None:
@@ -178,6 +224,7 @@ def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
                 "market_price": float(mkt_px or avg_cost or 0.0),
                 "stop_loss_price": sl_px if (sl_px is not None and sl_px > 0) else None,
                 "currency": ccy,
+                "multiplier": mult_std,
                 "cost_missing": cost_missing,
                 "price_provided": price_provided,
             }
@@ -306,13 +353,16 @@ class MockIBAdapter(BrokerAdapter):
             sym = str(item["symbol"]).upper()
             qty = float(item["quantity"])
             ccy = str(item.get("currency") or "USD").upper()
+            mult = float(item.get("multiplier") or 1.0)
             raw_avg_cost = float(item["avg_cost"])
             raw_mkt_px = float(item["market_price"]) if item.get("market_price") else raw_avg_cost
             raw_sl = item.get("stop_loss_price")
+            cost_missing = bool(item.get("cost_missing"))
+            price_provided = bool(item.get("price_provided", True))
 
-            if item.get("cost_missing"):
+            if mult > 1.0:
                 warnings.append(
-                    f"標的 {sym} 未讀到成本欄位（支援 avg_cost / Average Cost / 成本），已暫以現價替代計算以免未實現損益虛增，請確認 CSV 欄位名稱。"
+                    f"偵測到合約乘數／選擇權部位 {sym}（Multiplier = {mult:g}），已乘上合約乘數計算市值（選擇權具非線性風險，股票保證金模型僅供近似參考）。"
                 )
 
             fx_rate = 1.0
@@ -334,10 +384,30 @@ class MockIBAdapter(BrokerAdapter):
 
             pos = self._make_pos(sym, qty, avg_cost_usd, stop_loss=sl_usd, fallback_price=mkt_px_usd if mkt_px_usd > 0 else avg_cost_usd)
             pos.currency = ccy
-            # 若 CSV 明確提供現價（或非美元標的經匯率折算），保留 CSV 現價而不被示範清單價格覆寫
-            if mkt_px_usd > 0 and (item.get("price_provided", True) or ccy != "USD"):
+            # 若 CSV 明確提供現價（或非美元／乘數部位），保留 CSV 現價而不被示範清單價格覆寫
+            if mkt_px_usd > 0 and (price_provided or ccy != "USD" or mult > 1.0):
                 pos.market_price = mkt_px_usd
                 pos.data_sources["price"] = "csv"
+
+            # 嚴謹處理缺成本或同時缺成本與現價之情況，絕不讓 avg_cost=0 搭配正市價導致未實現損益虛增
+            if cost_missing and not price_provided:
+                if pos.market_price > 0:
+                    pos.avg_cost = pos.market_price
+                    warnings.append(
+                        f"標的 {sym} 未填寫成本與現價，已暫以系統參考價 (${pos.market_price:,.2f}) 同時帶入現價與成本（未實現損益設為 $0），請補齊 CSV 價格欄位。"
+                    )
+                else:
+                    pos.avg_cost = 0.0
+                    pos.market_price = 0.0
+                    warnings.append(
+                        f"標的 {sym} 未填寫成本與現價且無系統參考價，市值與成本均為 $0（無法評估損益與保證金），請補齊 CSV 價格欄位。"
+                    )
+            elif cost_missing and price_provided:
+                pos.avg_cost = pos.market_price
+                warnings.append(
+                    f"標的 {sym} 未讀到成本欄位（支援 avg_cost / Average Cost / 成本），已暫以 CSV 現價 (${pos.market_price:,.2f}) 替代成本（未實現損益設為 $0），請確認欄位名稱。"
+                )
+
             self.positions.append(pos)
 
         return {

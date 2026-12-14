@@ -240,26 +240,31 @@ class PreTradeRiskGatekeeper:
         #    (b) 未成交的買單絕不計入「可賣持股」，未成交的賣單絕不計入「可回補空單」，避免先核准賣單誤觸放空
         other_pending = list(pending_orders or [])
         broker_working_orders: List[OrderProposal] = []
+        open_same_side_stp_qty: float = 0.0
         raw_open_orders = broker.get_open_orders() if hasattr(broker, "get_open_orders") else []
         for bo in raw_open_orders or []:
             bo_type = str(bo.get("order_type") or "").upper()
-            # 保護性停損單 (STP) 屬條件離場保護，不當作主動新掛賣單重複扣減
-            if bo_type == "STP":
-                continue
-            bo_sym = str(bo.get("symbol") or "").upper()
+            bo_sym = str(bo.get("symbol") or "").upper().replace(" ", ".")
             bo_side_str = str(bo.get("side") or "").upper()
-            bo_qty = float(bo.get("quantity") or 0.0)
+            raw_rem = bo.get("remaining_quantity")
+            bo_qty = float(raw_rem if raw_rem is not None else (bo.get("quantity") or 0.0))
             bo_px = float(bo.get("price") or 0.0)
-            if bo_sym and bo_side_str in ("BUY", "SELL") and bo_qty > 0:
-                broker_working_orders.append(
-                    OrderProposal(
-                        symbol=bo_sym,
-                        side=OrderSide(bo_side_str),
-                        quantity=bo_qty,
-                        order_type=OrderType.LMT if bo_px > 0 else OrderType.MKT,
-                        limit_price=bo_px if bo_px > 0 else None,
-                    )
+            if bo_qty <= 0 or not bo_sym or bo_side_str not in ("BUY", "SELL"):
+                continue
+            # 保護性停損單 (STP / STP LMT / TRAIL) 不計入主動掛單扣減，但記錄同向停損股數以便在賣光持股時提醒撤單
+            if bo_type in ("STP", "STP LMT", "STP_LMT", "TRAIL"):
+                if bo_sym == prof.symbol and bo_side_str == proposal.side.value:
+                    open_same_side_stp_qty += bo_qty
+                continue
+            broker_working_orders.append(
+                OrderProposal(
+                    symbol=bo_sym,
+                    side=OrderSide(bo_side_str),
+                    quantity=bo_qty,
+                    order_type=OrderType.LMT if bo_px > 0 else OrderType.MKT,
+                    limit_price=bo_px if bo_px > 0 else None,
                 )
+            )
 
         all_working_orders = other_pending + broker_working_orders
         working_sell_qty = sum(
@@ -302,9 +307,21 @@ class PreTradeRiskGatekeeper:
             p_mark_px = p_prof.price if (p_prof.price is not None and p_prof.price > 0) else p_exec_px
             if p_exec_px <= 0:
                 continue
+            p_exist = next((p for p in sim_positions if p.symbol == p_sym), None)
+            # 保守單向原則：未成交的減倉單（如多單的待成交賣單、空單的待成交回補單）尚未真正釋放保證金，
+            # 絕不可計入已釋放之現金與保證金來美化新委託的 Cushion；僅將「會新占用保證金／消耗流動性」的未成交委託納入模擬！
+            if p_exist is not None and (p_exist.quantity * p_signed < 0):
+                # 若該未成交委託僅為減倉（未超過反向翻倉），跳過其保證金釋放效果；若超過既有部位，僅模擬超額新開倉部分
+                if abs(p_signed) <= abs(p_exist.quantity):
+                    continue
+                excess_open_signed = p_signed + p_exist.quantity
+                if p_prof.asset_class == AssetClass.STK:
+                    usd_ccy.cash_balance -= excess_open_signed * p_exec_px
+                p_exist.quantity = excess_open_signed
+                continue
+
             if p_prof.asset_class == AssetClass.STK:
                 usd_ccy.cash_balance -= p_signed * p_exec_px
-            p_exist = next((p for p in sim_positions if p.symbol == p_sym), None)
             if p_exist is None:
                 sim_positions.append(
                     Position(
@@ -327,11 +344,7 @@ class PreTradeRiskGatekeeper:
                     )
                 )
             else:
-                p_new_qty = p_exist.quantity + p_signed
-                if abs(p_new_qty) < 1e-6:
-                    sim_positions.remove(p_exist)
-                else:
-                    p_exist.quantity = p_new_qty
+                p_exist.quantity = p_exist.quantity + p_signed
 
         if prof.asset_class == AssetClass.STK:
             usd_ccy.cash_balance -= signed_qty * ref_price
@@ -489,10 +502,17 @@ class PreTradeRiskGatekeeper:
                 f"此委託屬於【減倉釋放流動性】操作：超額流動性將由 ${pre_summary.excess_liquidity:,.0f} "
                 f"提升至 ${post_summary.excess_liquidity:,.0f}（Cushion {pre_cushion_pct:.1f}% -> {post_cushion_pct:.1f}%）。"
             )
+            remaining_after_reduce = max(0.0, abs(existing_qty) - abs(signed_qty))
+            if open_same_side_stp_qty > remaining_after_reduce + 1e-6:
+                verdict = RiskVerdict.WARNING
+                reasons.append(
+                    f"【既有停損掛單未連動提醒】帳上仍有 {prof.symbol} 保護性停損單共 {open_same_side_stp_qty:g} 股掛單中；"
+                    f"本筆減倉成交後剩餘部位為 {remaining_after_reduce:g} 股，請務必同步撤銷或調降原停損單股數，否則停損單日後觸發將變成反向開倉（放空）！"
+                )
             if liq_grade.startswith("D"):
                 verdict = RiskVerdict.WARNING
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
-            title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
+            title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性・請留意附帶提醒）"
         else:
             # P0 防呆 A：賣超既有持股（含累計待核准與券商掛單）、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
             if is_oversell_to_short:
@@ -651,7 +671,7 @@ class PreTradeRiskGatekeeper:
             if max_safe_qty is not None and max_safe_qty < proposal.quantity:
                 recs.append(
                     f"依自訂門檻（Cushion >= {self.min_safe_cushion_pct:.0f}% 且單筆風險 <= {self.max_single_trade_risk_pct_nlv:.1f}% NLV），"
-                    f"上限為 {max_safe_qty:,.0f}（目前輸入為 {proposal.quantity:,.0f}）。"
+                    f"上限為 {max_safe_qty:g}（目前輸入為 {proposal.quantity:g}）。"
                 )
             elif verdict == RiskVerdict.PASS:
                 dist_ok_txt = (

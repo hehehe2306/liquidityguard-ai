@@ -517,7 +517,7 @@ class MarketDataProvider:
 
     def _fetch_live_profile(self, sym: str) -> AssetRiskProfile:
         is_fx = "." in sym and len(sym) == 7
-        yf_sym = f"{sym[:3]}{sym[4:]}=X" if is_fx else sym
+        yf_sym = f"{sym[:3]}{sym[4:]}=X" if is_fx else sym.replace(".", "-")
         now = datetime.now(timezone.utc)
 
         price: Optional[float] = None

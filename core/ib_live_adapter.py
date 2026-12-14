@@ -222,7 +222,9 @@ class LiveIBAdapter(BrokerAdapter):
         if asset_class == AssetClass.CASH or ("." in sym and len(sym) == 7):
             pair = sym.replace(".", "")
             return Forex(pair)
-        return Stock(sym, "SMART", "USD")
+        # 美股雙類別股（如 BRK.B、BF.B）在 IBKR SMART 合約代號使用空白分隔 "BRK B"
+        ib_sym = sym.replace(".", " ") if "." in sym else sym
+        return Stock(ib_sym, "SMART", "USD")
 
     def _build_order(self, proposal: OrderProposal):
         from ib_async import LimitOrder, MarketOrder, StopOrder  # type: ignore
@@ -803,7 +805,7 @@ class LiveIBAdapter(BrokerAdapter):
                 sym = (
                     f"{getattr(c, 'symbol', '')}.{getattr(c, 'currency', '')}"
                     if sec_type == "CASH"
-                    else str(getattr(c, "symbol", "") or "")
+                    else str(getattr(c, "symbol", "") or "").replace(" ", ".")
                 )
                 otype = str(getattr(o, "orderType", "") or "")
                 lmt_p = float(getattr(o, "lmtPrice", 0) or 0.0)
@@ -813,13 +815,25 @@ class LiveIBAdapter(BrokerAdapter):
                 if aux_p > 1e12:
                     aux_p = 0.0
                 px = lmt_p if otype == "LMT" else (aux_p or lmt_p)
+                total_q = float(getattr(o, "totalQuantity", 0) or 0.0)
+                filled_q = float(getattr(tr.orderStatus, "filled", 0) or 0.0)
+                rem_attr = getattr(tr.orderStatus, "remaining", None)
+                if rem_attr is not None and (filled_q > 0 or float(rem_attr) > 0):
+                    rem_q = max(0.0, float(rem_attr))
+                else:
+                    rem_q = max(0.0, total_q - filled_q)
+                if rem_q <= 0:
+                    continue
                 rows.append(
                     {
                         "order_id": int(getattr(o, "orderId", 0) or 0),
                         "symbol": sym,
                         "side": str(getattr(o, "action", "") or ""),
                         "order_type": otype,
-                        "quantity": float(getattr(o, "totalQuantity", 0) or 0.0),
+                        "quantity": rem_q,
+                        "remaining_quantity": rem_q,
+                        "total_quantity": total_q,
+                        "filled_quantity": filled_q,
                         "price": round(px, 4),
                         "status": status_str or "Submitted",
                     }

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.14.v14"
+APP_SCHEMA_VERSION = "2026.12.14.v15"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -1178,7 +1178,29 @@ with tab_ai:
                         else:
                             fill_res = broker.execute_order(po)
                             st.session_state.pending_orders.pop(idx)
-                            st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
+                            # 檢查減倉／平倉後是否仍有未連動的保護性停損單 (STP) 留在帳上，避免日後觸發變放空
+                            post_pos = next((p for p in broker.get_positions() if p.symbol.upper() == po.symbol.upper()), None)
+                            post_qty = abs(post_pos.quantity) if post_pos else 0.0
+                            lingering_stps = [
+                                bo for bo in (broker.get_open_orders() or [])
+                                if str(bo.get("symbol") or "").upper().replace(" ", ".") == po.symbol.upper()
+                                and str(bo.get("order_type") or "").upper() in ("STP", "STP LMT", "STP_LMT", "TRAIL")
+                                and str(bo.get("side") or "").upper() == po.side.value
+                            ]
+                            stp_sum = sum(float(bo.get("remaining_quantity") or bo.get("quantity") or 0.0) for bo in lingering_stps)
+                            if stp_sum > post_qty + 1e-6:
+                                st.session_state.chat_messages.append(
+                                    {
+                                        "role": "assistant",
+                                        "content": (
+                                            f"⚠️ **停損掛單未連動提醒**：`{po.symbol}` 已送出減倉／平倉委託，目前帳上仍有獨立停損單共 **`{stp_sum:g} 股`** 掛單中"
+                                            f"（高於剩餘部位 `{post_qty:g} 股`）。請至「帳上未成交掛單」同步撤銷或調降原停損單，避免停損觸發後變成反向放空！"
+                                        ),
+                                        "provider": "風控守門員提醒",
+                                        "tools": [],
+                                    }
+                                )
+                            st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']:g} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
                             st.rerun()
                 if oc3.button("取消", key=f"cancel_ord_{idx}", width="stretch"):
                     st.session_state.pending_orders.pop(idx)
@@ -1391,7 +1413,7 @@ with tab_gate:
         )
         m4.metric(
             "自訂門檻數量上限",
-            f"{check_res.max_safe_quantity:,.0f}" if check_res.max_safe_quantity is not None else "無法評估",
+            f"{check_res.max_safe_quantity:g}" if check_res.max_safe_quantity is not None else "無法評估",
             f"流動性：{check_res.market_liquidity_grade.split(' ')[0]}",
             delta_color="off",
         )

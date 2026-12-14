@@ -295,6 +295,13 @@ class LiquidityGuardCopilot:
     # 3. 內建確定性規則引擎（無 API Key 或選擇離線模式時執行，明確標示為「規則引擎（非 AI）」）
     # ------------------------------------------------------------------
     @staticmethod
+    def _fmt_qty(val: float) -> str:
+        """格式化股數：整數顯示千分位（如 20、1,000），小數保留有效位數（如 0.5、12.25，絕不四捨五入成 0）。"""
+        if abs(val - round(val)) < 1e-6:
+            return f"{int(round(val)):,}"
+        return f"{val:,.4f}".rstrip("0").rstrip(".")
+
+    @staticmethod
     def _is_negated_trade_intent(user_message: str) -> bool:
         """判斷使用者是否表達「否定交易意圖」或「純資訊查詢」，同時避免把正反問句誤判為否定。"""
         # 先移除正反問句（例如「要不要」「該不該」「能不能」），避免「要不要買」命中「不要買」
@@ -309,7 +316,7 @@ class LiquidityGuardCopilot:
         neg_pattern = (
             r"(?:並?不太?|不怎麼|沒太|沒什麼|沒|沒有|無|別|勿|切勿|暫不|先不|不曾|從不|絕不)"
             r"(?:打算|計劃|計畫|準備|想要|想|要|會|去|考慮)?"
-            r"\s*(?:買進|買入|買|賣出|賣掉|賣|加碼|下單|開倉|做多|做空|進場|追價)"
+            r"\s*(?:買進|買入|買|賣出|賣掉|減碼|減倉|賣|加碼|下單|開倉|做多|做空|進場|追價)"
         )
         if re.search(neg_pattern, cleaned):
             return True
@@ -323,21 +330,30 @@ class LiquidityGuardCopilot:
     @staticmethod
     def _detect_trade_side(user_message: str) -> Tuple[bool, str]:
         """偵測是否含交易動作與方向 (BUY/SELL)：
-        先排除「賣壓／賣盤／買盤」等市場名詞與「之後漲了再賣」等未來條件從句，避免方向顛倒。
+        1. 先排除「賣壓／賣盤／買盤」等市場名詞。
+        2. 若句中同時出現多個買賣動詞（例如「想買 20 股 NVDA，之後漲了再賣」或「跌了先賣 50 股 NVDA，再買」），
+           優先取『緊接具體股數』的那個動作動詞，避免不帶數量的補充語改變方向。
         """
         cleaned = re.sub(
             r"(?:賣壓|賣盤|賣方|賣家|賣氣|賣訊|買壓|買盤|買方|買家|買氣|買訊|超賣|超買)",
             "",
             user_message,
-        )
-        # 移除未來條件性的出場描述（例如「之後漲了再賣」「以後再賣」「等漲到再平倉」）
-        cleaned = re.sub(
-            r"(?:之後|以後|未來|到時候|等|漲了|跌了|獲利後|停損時)[^，。！？,\n]*?(?:再賣|賣出|賣掉|賣|平倉|減倉|買回|再買|買)",
-            "",
-            cleaned,
-        )
+        ).replace(",", "")
         buy_pat = r"(?:買進|買入|加碼|做多|開倉|買|BUY)"
-        sell_pat = r"(?:賣出|賣掉|減倉|做空|平倉|賣|SELL)"
+        sell_pat = r"(?:賣出|賣掉|減碼|減倉|做空|平倉|賣|SELL)"
+
+        # 優先尋找直接帶數量的動作動詞（如「買 20 股」「賣 50 股」「減碼 30 股」）
+        with_qty = list(
+            re.finditer(
+                rf"(?:({buy_pat})|({sell_pat}))\s*-?\d+(?:\.\d+)?",
+                cleaned,
+                re.IGNORECASE,
+            )
+        )
+        if with_qty:
+            chosen = with_qty[-1]
+            return True, ("SELL" if chosen.group(2) else "BUY")
+
         combined = list(re.finditer(rf"({buy_pat})|({sell_pat})", cleaned, re.IGNORECASE))
         if not combined:
             has_other = any(k in cleaned for k in ("下單", "追"))
@@ -348,11 +364,11 @@ class LiquidityGuardCopilot:
 
     @staticmethod
     def _extract_trade_quantity(user_message: str) -> Optional[float]:
-        """從自然語言訊息中優先解析『委託股數』，避免誤抓現價或既有持股數（如「持有 200 股，想再買進 20 股」-> 20）。"""
+        """從自然語言訊息中優先解析『委託股數』（保留負號以便攔截負股數輸入），避免誤抓現價或既有持股數。"""
         text = user_message.replace(",", "")
-        # 1. 最優先：緊接在交易動作動詞後的數字（多組並存取最後一個動作，如「持有 200 股，想再買進 20 股」-> 20）
+        # 1. 最優先：緊接在交易動作動詞後的數字（含負數與小數，如「買進 -20 股」「減碼 0.5 股」）
         verb_matches = re.findall(
-            r"(?:買進|買入|買|賣出|賣掉|賣|加碼|減倉|做多|做空|開倉|平倉|BUY|SELL)\s*(\d+(?:\.\d+)?)\s*(?:股|張|shares?|shs?)?",
+            r"(?:買進|買入|買|賣出|賣掉|減碼|減倉|賣|加碼|做多|做空|開倉|平倉|BUY|SELL)\s*(-?\d+(?:\.\d+)?)\s*(?:股|張|shares?|shs?)?",
             text,
             re.IGNORECASE,
         )
@@ -360,7 +376,7 @@ class LiquidityGuardCopilot:
             return float(verb_matches[-1])
         # 2. 次優先：明確帶「股 / 張 / shares」單位，但排除「持有／持股／原有／現有」前綴
         hold_prefix = re.compile(r"(?:持有|持股|原有|現有|手上有|目前有|已有)\s*$")
-        for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:股|張|shares?|shs?)", text, re.IGNORECASE):
+        for m in re.finditer(r"(-?\d+(?:\.\d+)?)\s*(?:股|張|shares?|shs?)", text, re.IGNORECASE):
             prefix = text[max(0, m.start() - 6) : m.start()]
             if hold_prefix.search(prefix):
                 continue
@@ -370,7 +386,7 @@ class LiquidityGuardCopilot:
             r"(?:現價|市價|價格|限價|停損價?|目標價|均價|成本價?|持有|持股|跌到?|漲到?|@|＠|\$|US\$)\s*$",
             re.IGNORECASE,
         )
-        for m in re.finditer(r"\d+(?:\.\d+)?", text):
+        for m in re.finditer(r"-?\d+(?:\.\d+)?", text):
             prefix = text[max(0, m.start() - 8) : m.start()]
             suffix = text[m.end() : m.end() + 2]
             if price_prefix.search(prefix):
@@ -399,11 +415,11 @@ class LiquidityGuardCopilot:
                 "QT", "QE", "HY", "ETF", "FX", "TWS", "STP", "LMT", "MKT", "DON", "NOT",
                 "DONT", "NEVER", "AVOID", "STOP", "SKIP", "NO", "DO", "TO", "WANT", "PLAN",
             }
-            for m_sym in re.finditer(r"\b([A-Z]{2,5}(?:\.[A-Z]{3})?)\b", msg_upper):
+            for m_sym in re.finditer(r"(?<![A-Z0-9])([A-Z]{1,5}\.[A-Z]{1,3}|[A-Z]{2,5})(?![A-Z0-9]|\.[A-Z])", msg_upper):
                 tok = m_sym.group(1)
                 if tok not in _non_ticker_tokens and tok not in detected_symbols:
                     detected_symbols.append(tok)
-            if not detected_symbols and "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
+            if not detected_symbols and "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "減碼", "網格", "股"]):
                 detected_symbols.append("SPY")
         detected_symbol: Optional[str] = detected_symbols[0] if len(detected_symbols) == 1 else (detected_symbols[0] if detected_symbols else None)
 
@@ -598,6 +614,19 @@ class LiquidityGuardCopilot:
             sym = detected_symbol
             side = detected_side
             side_zh = "買進" if side == "BUY" else "賣出"
+            if detected_qty is not None and detected_qty < 0:
+                return CopilotTurnResponse(
+                    reply_markdown=(
+                        f"### ⚠️ 委託股數不得為負數（偵測到 `{self._fmt_qty(detected_qty)} 股`）\n\n"
+                        f"系統已攔截負數數量，避免將負號忽略而誤算成正數委託。\n\n"
+                        f"- 請輸入大於 0 的股數，例如：`買進 20 股 {sym}` 或 `賣出 20 股 {sym}`。"
+                    ),
+                    provider_used="規則引擎（非 AI）",
+                    is_rule_engine=True,
+                    tool_calls_made=executor.audit_logs,
+                    staged_orders=[],
+                    draft_orders=[],
+                )
             if detected_qty is None or detected_qty <= 0:
                 return CopilotTurnResponse(
                     reply_markdown=(
@@ -657,12 +686,13 @@ class LiquidityGuardCopilot:
                 if check.get("suggested_stop_loss") is not None and check.get("stop_loss_risk_usd") is not None
                 else "無法評估"
             )
-            safe_q_str = f"{safe_q:,.0f}" if safe_q is not None else "無法評估"
+            safe_q_str = self._fmt_qty(float(safe_q)) if safe_q is not None else "無法評估"
+            qty_str = self._fmt_qty(qty)
 
             lines = [
-                f"### 🚦 下單前風控守門員試算：{side} {qty:,.0f} {sym} ➔ {badge}",
+                f"### 🚦 下單前風控守門員試算：{side} {qty_str} {sym} ➔ {badge}",
                 "",
-                f"> 🔎 **我理解的是：`{side_zh} ({side})` ／ `{sym}` ／ `{qty:,.0f} 股`**（對話僅供風控試算，**不會自動建立待核准委託**；若方向或股數理解有誤請直接重述，確認無誤後再按下方「加入待核准」）。",
+                f"> 🔎 **我理解的是：`{side_zh} ({side})` ／ `{sym}` ／ `{qty_str} 股`**（對話僅供風控試算，**不會自動建立待核准委託**；若方向或股數理解有誤請直接重述，確認無誤後再按下方「加入待核准」）。",
                 "",
                 "| 指標項目 | 下單前 | 下單後預估 | 門檻說明 |",
                 "| :--- | :---: | :---: | :---: |",
@@ -697,7 +727,7 @@ class LiquidityGuardCopilot:
                 so = draft_list[-1]
                 adj_label = "調整後草稿" if so.quantity < qty else "試算草稿"
                 lines.append(
-                    f"\n📋 已產出{adj_label}（`{side_zh} {so.quantity:,.0f} 股 {sym}` ＠ `${so.limit_price or 0:,.2f}`）。**尚未加入待核准佇列**，請核對上述方向與股數無誤後，點擊下方按鈕加入待核准委託。"
+                    f"\n📋 已產出{adj_label}（`{side_zh} {self._fmt_qty(so.quantity)} 股 {sym}` ＠ `${so.limit_price or 0:,.2f}`）。**尚未加入待核准佇列**，請核對上述方向與股數無誤後，點擊下方按鈕加入待核准委託。"
                 )
             return CopilotTurnResponse(
                 reply_markdown="\n".join(lines),

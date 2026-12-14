@@ -1051,3 +1051,131 @@ def test_round3_math_csv_broker_open_orders_and_chat_guards() -> None:
     r_en_neg = copilot.chat("don't buy 20 NVDA", broker_a, md)
     assert r_en_neg.draft_orders == []
     assert r_en_neg.staged_orders == []
+
+
+# ======================================================================
+# 第四輪 QA 回歸測試：
+# 1. 未成交賣單絕不提前釋放保證金（單向保守原則）
+# 2. 「漲了／跌了／等…賣／買」3 句退步修復（且不破壞「之後漲了再賣」）
+# 3. TWS 賣光持股時既有停損單未連動提醒 + 部分成交單只扣 remaining_quantity
+# 4. CSV IBKR 選擇權 Multiplier=100 ($1,200 而非 $12) + 成本現價皆缺不虛增損益
+# 5. 減碼=賣出、買進 -20 股攔截、0.5 股不變 0 股、BRK.B 不被切成 BRK
+# ======================================================================
+def test_round4_conservative_pending_sells_tws_csv_and_chat_regressions() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    gate = PreTradeRiskGatekeeper()
+    copilot = LiquidityGuardCopilot(provider="offline")
+
+    # 1. 核心保守原則：劇本 B 買進 50 股 AAPL，即使佇列中有三張大額未成交賣單，也絕不可提前算成已釋放保證金！
+    broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
+    base_buy = gate.evaluate(broker_b, md, OrderProposal(symbol="AAPL", side=OrderSide.BUY, quantity=50))
+    assert base_buy.verdict == RiskVerdict.REJECT
+
+    three_unfilled_sells = [
+        OrderProposal(symbol="NVDA", side=OrderSide.SELL, quantity=600, limit_price=140.0),
+        OrderProposal(symbol="TSLA", side=OrderSide.SELL, quantity=200, limit_price=350.0),
+        OrderProposal(symbol="PLTR", side=OrderSide.SELL, quantity=400, limit_price=70.0),
+    ]
+    with_sells_buy = gate.evaluate(
+        broker_b,
+        md,
+        OrderProposal(symbol="AAPL", side=OrderSide.BUY, quantity=50),
+        pending_orders=three_unfilled_sells,
+    )
+    assert with_sells_buy.verdict == RiskVerdict.REJECT
+    assert with_sells_buy.post_cushion_pct == pytest.approx(base_buy.post_cushion_pct, abs=0.01)
+
+    # 反之，未成交買單必須扣減可用流動性（讓結果更保守）
+    unfilled_buy = [OrderProposal(symbol="MSFT", side=OrderSide.BUY, quantity=20, limit_price=430.0)]
+    with_buys = gate.evaluate(
+        broker_b,
+        md,
+        OrderProposal(symbol="AAPL", side=OrderSide.BUY, quantity=50),
+        pending_orders=unfilled_buy,
+    )
+    assert with_buys.post_excess_liquidity < base_buy.post_excess_liquidity
+
+    # 2. 聊天句型退步修復驗證
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    r_up_sell = copilot.chat("NVDA 漲了很多想賣 50 股", broker_a, md)
+    assert len(r_up_sell.draft_orders) == 1
+    assert r_up_sell.draft_orders[0].side == OrderSide.SELL and r_up_sell.draft_orders[0].quantity == 50.0
+
+    r_wait_buy = copilot.chat("等一下想買 20 股 NVDA", broker_a, md)
+    assert len(r_wait_buy.draft_orders) == 1
+    assert r_wait_buy.draft_orders[0].side == OrderSide.BUY and r_wait_buy.draft_orders[0].quantity == 20.0
+
+    r_drop_sell = copilot.chat("跌了先賣 50 股 NVDA，再買", broker_a, md)
+    assert len(r_drop_sell.draft_orders) == 1
+    assert r_drop_sell.draft_orders[0].side == OrderSide.SELL and r_drop_sell.draft_orders[0].quantity == 50.0
+
+    r_still_ok = copilot.chat("想買 20 股 NVDA，之後漲了再賣", broker_a, md)
+    assert len(r_still_ok.draft_orders) == 1
+    assert r_still_ok.draft_orders[0].side == OrderSide.BUY and r_still_ok.draft_orders[0].quantity == 20.0
+
+    # 3a. 賣光持股（Scenario A 持有 200 股 NVDA 且掛有 200 股 STP 停損單）必須出現黃燈與未連動停損提醒
+    res_close_with_stp = gate.evaluate(broker_a, md, OrderProposal(symbol="NVDA", side=OrderSide.SELL, quantity=200))
+    assert res_close_with_stp.verdict == RiskVerdict.WARNING
+    assert any("既有停損掛單未連動提醒" in r for r in res_close_with_stp.reasons)
+
+    # 3b. 部分成交掛單（總股數 100、已成交 60、剩餘未成交 remaining_quantity=40）：持有 100 股 AAPL 時再賣 60 股應放行，賣 61 股才攔截
+    class BrokerPartialFill(MockIBAdapter):
+        def get_open_orders(self) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "order_id": 8801,
+                    "symbol": "AAPL",
+                    "side": "SELL",
+                    "order_type": "LMT",
+                    "quantity": 40.0,
+                    "remaining_quantity": 40.0,
+                    "total_quantity": 100.0,
+                    "filled_quantity": 60.0,
+                    "price": 230.0,
+                    "status": "Submitted",
+                }
+            ]
+
+    broker_pf = BrokerPartialFill(md, "scenario_a_balanced")
+    res_pf_60 = gate.evaluate(broker_pf, md, OrderProposal(symbol="AAPL", side=OrderSide.SELL, quantity=60))
+    assert res_pf_60.verdict != RiskVerdict.REJECT
+    res_pf_61 = gate.evaluate(broker_pf, md, OrderProposal(symbol="AAPL", side=OrderSide.SELL, quantity=61))
+    assert res_pf_61.verdict == RiskVerdict.REJECT
+
+    # 4a. IBKR Activity Statement 選擇權 Multiplier=100：2 口 × $6 應算成 $1,200（絕非 $12）
+    ibkr_opt_csv = (
+        "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value\n"
+        "Open Positions,Data,Summary,Equity and Index Options,USD,AAPL 20DEC26 230 C,2,100,5.50,1100,6.00,1200\n"
+    )
+    broker_opt = MockIBAdapter(md, "scenario_a_balanced")
+    imp_opt = broker_opt.load_csv_portfolio(ibkr_opt_csv)
+    opt_pos = broker_opt.get_positions()[0]
+    assert opt_pos.market_value_usd == pytest.approx(1200.0, abs=0.01)
+    assert opt_pos.unrealized_pnl_usd == pytest.approx(100.0, abs=0.01)
+    assert any("Multiplier = 100" in w for w in imp_opt["warnings"])
+
+    # 4b. CSV 成本與現價都沒填時，未實現損益必須為 $0（絕不可成本=0 虛增獲利），且警告精準說明
+    csv_both_missing = "symbol,quantity\nAAPL,10\nUNKNOWNXYZ,10\n"
+    broker_bm = MockIBAdapter(md, "scenario_a_balanced")
+    imp_bm = broker_bm.load_csv_portfolio(csv_both_missing)
+    bm_map = {p.symbol: p for p in broker_bm.get_positions()}
+    assert bm_map["AAPL"].unrealized_pnl_usd == pytest.approx(0.0, abs=0.01)
+    assert bm_map["UNKNOWNXYZ"].unrealized_pnl_usd == pytest.approx(0.0, abs=0.01)
+    assert any("未填寫成本與現價" in w for w in imp_bm["warnings"])
+
+    # 5. 四項小問題：減碼、買進 -20 股、0.5 股顯示、BRK.B 代號完整保留
+    r_trim = copilot.chat("減碼 30 股 AAPL", broker_a, md)
+    assert len(r_trim.draft_orders) == 1 and r_trim.draft_orders[0].side == OrderSide.SELL and r_trim.draft_orders[0].quantity == 30.0
+
+    r_neg_qty = copilot.chat("買進 -20 股 NVDA", broker_a, md)
+    assert r_neg_qty.draft_orders == [] and "不得為負數" in r_neg_qty.reply_markdown
+
+    r_frac = copilot.chat("買進 0.5 股 NVDA", broker_a, md)
+    assert "0.5 股" in r_frac.reply_markdown
+    assert "`0 股`" not in r_frac.reply_markdown
+    assert len(r_frac.draft_orders) == 1 and r_frac.draft_orders[0].quantity == pytest.approx(0.5)
+
+    md.set_custom_profile("BRK.B", price=455.0, beta=0.88, atr_14=5.2, adv_usd=1_500_000_000, spread_bps=1.5)
+    r_brkb = copilot.chat("買進 10 股 BRK.B", broker_a, md)
+    assert "`BRK.B`" in r_brkb.reply_markdown
+    assert len(r_brkb.draft_orders) == 1 and r_brkb.draft_orders[0].symbol == "BRK.B"
