@@ -175,7 +175,7 @@ class MockIBAdapter(BrokerAdapter):
 
         if scenario_key == "scenario_b_high_leverage":
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=-198_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="USD", cash_balance=-198_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.0539, credit_apr=0.0389, param_source="demo"),
                 CurrencyBalance(currency="TWD", cash_balance=200_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
             ]
             self.positions = [
@@ -186,7 +186,7 @@ class MockIBAdapter(BrokerAdapter):
             ]
         elif scenario_key == "scenario_c_fx_carry":
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=-92_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="USD", cash_balance=-92_000.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.0539, credit_apr=0.0389, param_source="demo"),
                 CurrencyBalance(currency="TWD", cash_balance=2_600_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
                 CurrencyBalance(currency="JPY", cash_balance=7_500_000.0, fx_rate_to_usd=0.00658, collateral_haircut=0.05, borrow_apr=0.018, credit_apr=0.002, param_source="demo"),
                 CurrencyBalance(currency="EUR", cash_balance=12_000.0, fx_rate_to_usd=1.058, collateral_haircut=0.03, borrow_apr=0.048, credit_apr=0.028, param_source="demo"),
@@ -199,7 +199,7 @@ class MockIBAdapter(BrokerAdapter):
             ]
         else:
             self.currencies = [
-                CurrencyBalance(currency="USD", cash_balance=42_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"),
+                CurrencyBalance(currency="USD", cash_balance=42_500.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.0539, credit_apr=0.0389, param_source="demo"),
                 CurrencyBalance(currency="TWD", cash_balance=450_000.0, fx_rate_to_usd=0.0308, collateral_haircut=0.05, borrow_apr=0.035, credit_apr=0.012, param_source="demo"),
             ]
             self.positions = [
@@ -220,7 +220,7 @@ class MockIBAdapter(BrokerAdapter):
 
         # 預設常見幣別示範匯率（僅用於 CSV 匯入之非美元現金折算，若為其他幣別則不捏造）
         _fx_ref = {
-            "USD": (1.0, 0.0, 0.063, 0.043),
+            "USD": (1.0, 0.0, 0.0539, 0.0389),
             "TWD": (0.0308, 0.05, 0.035, 0.012),
             "JPY": (0.00658, 0.05, 0.018, 0.002),
             "EUR": (1.058, 0.03, 0.048, 0.028),
@@ -379,7 +379,7 @@ class MockIBAdapter(BrokerAdapter):
         usd_bal = next((c for c in self.currencies if c.currency == "USD"), None)
         if usd_bal is None:
             usd_bal = CurrencyBalance(
-                currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.063, credit_apr=0.043, param_source="demo"
+                currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, borrow_apr=0.0539, credit_apr=0.0389, param_source="demo"
             )
             self.currencies.insert(0, usd_bal)
 

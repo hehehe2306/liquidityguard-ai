@@ -232,12 +232,14 @@ class PreTradeRiskGatekeeper:
         else:
             liq_grade = "無法評估 (缺成交量或價差)"
 
-        # 2. 判斷此委託是否屬於「減倉降險單 (Risk-Reducing Order)」
+        # 2. 判斷此委託是否屬於「減倉降險單」或「賣超持股誤轉放空」
         existing = next((p for p in positions if p.symbol == prof.symbol), None)
         existing_qty = existing.quantity if existing else 0.0
         is_reducing_position = (existing_qty > 0 and signed_qty < 0 and abs(signed_qty) <= existing_qty) or (
             existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(existing_qty)
         )
+        is_oversell_to_short = existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > existing_qty
+        is_overbuy_to_long = existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > abs(existing_qty)
 
         # 3. 模擬下單後持倉與保證金（優先呼叫真實 IB whatIfOrder API，否則本地官方基準＋增減量）
         sim_positions: List[Position] = [p.model_copy(deep=True) for p in positions]
@@ -409,6 +411,41 @@ class PreTradeRiskGatekeeper:
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
             title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
+            # P0 防呆 A：賣超既有持股導致意外反手放空（或空單回補超買）-> 強制紅燈攔截並將安全上限壓回平倉數量
+            if is_oversell_to_short:
+                short_excess = abs(signed_qty) - existing_qty
+                verdict = RiskVerdict.REJECT
+                max_safe_qty = float(existing_qty)
+                reasons.append(
+                    f"【賣超持股・誤轉放空攔截】目前僅持有 {existing_qty:g} 股 {prof.symbol}，賣出 {proposal.quantity:g} 股將超賣並反手放空 {short_excess:g} 股；"
+                    f"為避免誤下空單已攔截送單（若僅欲平倉，上限為 {existing_qty:g} 股）。"
+                )
+            elif is_overbuy_to_long:
+                long_excess = abs(signed_qty) - abs(existing_qty)
+                verdict = RiskVerdict.REJECT
+                max_safe_qty = float(abs(existing_qty))
+                reasons.append(
+                    f"【回補超買・誤轉作多攔截】目前空單僅 {abs(existing_qty):g} 股 {prof.symbol}，買進 {proposal.quantity:g} 股將超買並反手作多 {long_excess:g} 股；"
+                    f"已攔截送單（若僅欲回補平倉，上限為 {abs(existing_qty):g} 股）。"
+                )
+
+            # P0 防呆 B：停損價方向填反（買進停損 >= 參考價，或放空停損 <= 參考價）-> 一成立即觸發，強制紅燈攔截
+            if proposal.stop_loss_price is not None and proposal.stop_loss_price > 0:
+                if proposal.side == OrderSide.BUY and proposal.stop_loss_price >= ref_price:
+                    verdict = RiskVerdict.REJECT
+                    max_safe_qty = 0.0
+                    reasons.append(
+                        f"【停損方向錯誤（禁止送單）】買進委託之保護性停損價 (${proposal.stop_loss_price:,.2f}) "
+                        f"不得高於或等於參考價 (${ref_price:,.2f})，否則停損單一成立將立即觸發平倉。"
+                    )
+                elif proposal.side == OrderSide.SELL and proposal.stop_loss_price <= ref_price:
+                    verdict = RiskVerdict.REJECT
+                    max_safe_qty = 0.0
+                    reasons.append(
+                        f"【停損方向錯誤（禁止送單）】賣出／放空委託之保護性停損價 (${proposal.stop_loss_price:,.2f}) "
+                        f"不得低於或等於參考價 (${ref_price:,.2f})，否則停損單一成立將立即觸發回補。"
+                    )
+
             if post_summary.net_liquidation <= 0 or post_summary.excess_liquidity <= 0:
                 verdict = RiskVerdict.REJECT
                 reasons.append(

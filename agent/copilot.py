@@ -454,12 +454,33 @@ class LiquidityGuardCopilot:
                 staged_orders=executor.staged_orders,
             )
 
-        # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員
-        if any(k in user_message for k in ["買", "賣", "加碼", "追", "做多", "做空", "開倉", "下單", "BUY", "SELL"]):
+        # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員（P0 修正：先排除否定句與純查詢，且未給股數絕不自行捏造 150 股排單！）
+        _negation_phrases = (
+            "不想買", "不要買", "不買", "別買", "沒要買", "沒有要買", "不打算買", "先不買", "暫不買",
+            "不想賣", "不要賣", "不賣", "別賣", "沒要賣", "沒有要賣", "不打算賣", "先不賣", "暫不賣",
+            "不要下單", "不下單", "不想下單", "只想知道", "只要看", "只需看", "先看目前",
+        )
+        is_negated_or_info_only = any(p in user_message for p in _negation_phrases)
+        if (not is_negated_or_info_only) and any(
+            k in user_message for k in ["買", "賣", "加碼", "追", "做多", "做空", "開倉", "下單", "BUY", "SELL"]
+        ):
             sym = detected_symbol or "NVDA"
             side = "SELL" if any(k in user_message for k in ["賣", "減倉", "做空", "平倉", "SELL"]) else "BUY"
             nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", user_message.replace(",", ""))]
-            qty = nums[0] if nums else 150.0
+            if not nums:
+                return CopilotTurnResponse(
+                    reply_markdown=(
+                        f"### ℹ️ 請提供明確委託數量以進行下單前檢核\n\n"
+                        f"偵測到你想評估 `{side} {sym}`，但訊息中未指定股數（系統不自行捏造預設股數或建立待核准委託單）。\n\n"
+                        f"- 請補充數量，例如：`買進 100 股 {sym}` 或 `賣出 50 股 {sym}`。\n"
+                        f"- 若只想查詢目前帳戶槓桿與超額流動性，可直接問「目前帳戶槓桿多少」。"
+                    ),
+                    provider_used="規則引擎（非 AI）",
+                    is_rule_engine=True,
+                    tool_calls_made=executor.audit_logs,
+                    staged_orders=[],
+                )
+            qty = nums[0]
             check = json.loads(
                 executor.execute("evaluate_pretrade_order", {"symbol": sym, "side": side, "quantity": qty})
             )
@@ -467,15 +488,17 @@ class LiquidityGuardCopilot:
 
             safe_q = check.get("max_safe_quantity")
             stage_qty: float = 0.0
-            if check["verdict"] != "UNAVAILABLE" and check.get("submit_allowed"):
-                if side == "SELL":
-                    stage_qty = qty
-                elif check["verdict"] == "PASS":
+            if check["verdict"] not in ("UNAVAILABLE", "REJECT") and check.get("submit_allowed"):
+                if check["verdict"] == "PASS":
                     stage_qty = qty
                 elif safe_q is not None and safe_q > 0:
                     stage_qty = min(qty, float(safe_q))
 
+            staged_stop = check.get("suggested_stop_loss") if side == "BUY" else None
             if stage_qty > 0 and check.get("reference_price"):
+                was_trimmed = stage_qty < qty
+                stop_note = f"並附帶 2x ATR 停損 (${staged_stop:,.2f})" if staged_stop else "（減倉／賣出單未附帶獨立停損）"
+                qty_note = f"已由 {qty:g} 股縮減至安全上限 {stage_qty:g} 股" if was_trimmed else f"依輸入數量 {stage_qty:g} 股"
                 executor.execute(
                     "stage_order_for_approval",
                     {
@@ -483,8 +506,8 @@ class LiquidityGuardCopilot:
                         "side": side,
                         "quantity": stage_qty,
                         "limit_price": check["reference_price"],
-                        "stop_loss_price": check.get("suggested_stop_loss") if side == "BUY" else None,
-                        "rationale": f"經守門員審核 ({check['verdict']})，控制在自訂安全緩衝線與 2x ATR 停損內。",
+                        "stop_loss_price": staged_stop,
+                        "rationale": f"經守門員審核 ({check['verdict']})，{qty_note}{stop_note}。",
                     },
                 )
 
@@ -525,8 +548,9 @@ class LiquidityGuardCopilot:
                 lines.append(f"- {r}")
             if executor.staged_orders:
                 so = executor.staged_orders[-1]
+                adj_label = "調整後委託單" if so.quantity < qty else "待核准委託單"
                 lines.append(
-                    f"\n✅ 已將調整後委託單（`{side} {so.quantity:,.0f} {sym}` ＠ `${so.limit_price or 0:,.2f}`）送至下方**待人工核准執行卡**（報價 60 秒內有效）。"
+                    f"\n✅ 已將{adj_label}（`{side} {so.quantity:,.0f} {sym}` ＠ `${so.limit_price or 0:,.2f}`）送至上方**待人工核准執行卡**（報價 60 秒內有效）。"
                 )
             return CopilotTurnResponse(
                 reply_markdown="\n".join(lines),

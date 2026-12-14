@@ -775,3 +775,52 @@ def test_stress_waterfall_accounting_identity() -> None:
     assert wf.projected_portfolio_pnl_usd < 0
     assert wf.projected_fx_impact_usd < 0
     assert wf.projected_excess_liquidity < 0  # 高槓桿劇本 B 在 2022 升息情境下跌破 $0 強平線
+
+
+# ======================================================================
+# 實測 P0 守門員回歸測試：否定句、停損方向填反、賣超轉放空與統一融資利率
+# ======================================================================
+def test_p0_gatekeeper_negation_inverted_stop_and_oversell_guards() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    copilot = LiquidityGuardCopilot(provider="offline")
+    gate = PreTradeRiskGatekeeper()
+
+    # 1. 否定句絕不能變成買單，且不得擅自捏造 150 股排入待核准
+    neg_res = copilot.chat("我不想買 NVDA，只想知道目前槓桿多少", broker_a, md)
+    assert neg_res.staged_orders == []
+    assert "槓桿" in neg_res.reply_markdown
+
+    # 1b. 未填股數的買賣詢問不得捏造預設 150 股排單
+    no_qty_res = copilot.chat("我想買 NVDA", broker_a, md)
+    assert no_qty_res.staged_orders == []
+    assert "請提供明確委託數量" in no_qty_res.reply_markdown
+
+    # 2. 停損價方向填反（買進限價 138.50、停損 150.0）必須紅燈攔截且禁止送單
+    inv_res = gate.evaluate(
+        broker_a,
+        md,
+        OrderProposal(symbol="NVDA", side=OrderSide.BUY, quantity=50, limit_price=138.5, stop_loss_price=150.0),
+    )
+    assert inv_res.verdict == RiskVerdict.REJECT
+    assert inv_res.submit_allowed is False
+    assert inv_res.max_safe_quantity == 0.0
+    assert any("停損方向錯誤" in r for r in inv_res.reasons)
+
+    # 3. 賣超持股（持有 100 股 AAPL 卻賣 500 股 -> 誤轉放空 400 股）必須紅燈攔截，安全上限壓回 100 股，且對話不得排入 500 股
+    over_res = gate.evaluate(
+        broker_a,
+        md,
+        OrderProposal(symbol="AAPL", side=OrderSide.SELL, quantity=500),
+    )
+    assert over_res.verdict == RiskVerdict.REJECT
+    assert over_res.submit_allowed is False
+    assert over_res.max_safe_quantity == 100.0
+    assert any("賣超持股" in r for r in over_res.reasons)
+
+    over_chat = copilot.chat("賣出 500 股 AAPL", broker_a, md)
+    assert over_chat.staged_orders == []
+
+    # 4. 示範帳本美元融資利率統一為 5.39%（與總經頁 EFFR 3.89% + 1.50% 一致）
+    usd_c = next(c for c in broker_a.get_currency_balances() if c.currency == "USD")
+    assert usd_c.borrow_apr == pytest.approx(0.0539, abs=1e-4)
