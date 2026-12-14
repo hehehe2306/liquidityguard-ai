@@ -168,10 +168,12 @@ class AgentToolExecutor:
         broker: BrokerAdapter,
         market_data: MarketDataProvider,
         macro_provider: Optional[MacroContextProvider] = None,
+        pending_orders: Optional[List[OrderProposal]] = None,
     ) -> None:
         self.broker = broker
         self.market_data = market_data
         self.macro_provider = macro_provider or MacroContextProvider()
+        self.pending_orders: List[OrderProposal] = list(pending_orders or [])
         self.gatekeeper = PreTradeRiskGatekeeper()
         self.grid_sim = GridMarginSimulator()
         self.stress_tester = PortfolioStressTester()
@@ -253,7 +255,12 @@ class AgentToolExecutor:
                 limit_price=float(args["limit_price"]) if args.get("limit_price") else None,
                 stop_loss_price=float(args["stop_loss_price"]) if args.get("stop_loss_price") else None,
             )
-            res = self.gatekeeper.evaluate(self.broker, self.market_data, proposal)
+            res = self.gatekeeper.evaluate(
+                self.broker,
+                self.market_data,
+                proposal,
+                pending_orders=self.pending_orders,
+            )
             return res.model_dump()
 
         if name == "simulate_grid_strategy_risk":

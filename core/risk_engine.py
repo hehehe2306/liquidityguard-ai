@@ -143,6 +143,7 @@ class PreTradeRiskGatekeeper:
         proposal: OrderProposal,
         quote_override: Optional[Quote] = None,
         now: Optional[datetime] = None,
+        pending_orders: Optional[List[OrderProposal]] = None,
     ) -> PreTradeCheckResult:
         now_utc = now or datetime.now(timezone.utc)
         if now_utc.tzinfo is None:
@@ -233,16 +234,35 @@ class PreTradeRiskGatekeeper:
             liq_grade = "無法評估 (缺成交量或價差)"
 
         # 2. 判斷此委託是否屬於「減倉降險單」、「賣超持股誤轉放空」或「無持股直接放空」
+        #    同時計入其他待核准委託 (pending_orders)，防止重複送出多張賣單累計賣超放空
+        other_pending = list(pending_orders or [])
+        pending_same_sym_signed_qty = sum(
+            (o.quantity if o.side == OrderSide.BUY else -o.quantity)
+            for o in other_pending
+            if o.symbol.upper() == prof.symbol
+        )
         existing = next((p for p in positions if p.symbol == prof.symbol), None)
         existing_qty = existing.quantity if existing else 0.0
-        is_reducing_position = (existing_qty > 0 and signed_qty < 0 and abs(signed_qty) <= existing_qty) or (
-            existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(existing_qty)
-        )
-        is_oversell_to_short = existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > existing_qty
-        is_naked_short = existing_qty == 0 and signed_qty < 0 and prof.asset_class == AssetClass.STK
-        is_overbuy_to_long = existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > abs(existing_qty)
+        effective_existing_qty = existing_qty + pending_same_sym_signed_qty
 
-        # 3. 模擬下單後持倉與保證金（優先呼叫真實 IB whatIfOrder API，否則本地官方基準＋增減量）
+        is_reducing_position = (
+            effective_existing_qty > 0 and signed_qty < 0 and abs(signed_qty) <= effective_existing_qty
+        ) or (
+            effective_existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(effective_existing_qty)
+        )
+        is_oversell_to_short = (
+            (effective_existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > effective_existing_qty)
+            or (existing_qty > 0 and effective_existing_qty <= 0 and signed_qty < 0)
+        )
+        is_naked_short = (
+            existing_qty == 0 and effective_existing_qty <= 0 and signed_qty < 0 and prof.asset_class == AssetClass.STK
+        )
+        is_overbuy_to_long = (
+            (effective_existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > abs(effective_existing_qty))
+            or (existing_qty < 0 and effective_existing_qty >= 0 and signed_qty > 0)
+        )
+
+        # 3. 模擬下單後持倉與保證金（先套用其他待核准委託，再套用本筆委託；優先呼叫真實 IB whatIfOrder API）
         sim_positions: List[Position] = [p.model_copy(deep=True) for p in positions]
         sim_currencies: List[CurrencyBalance] = [c.model_copy(deep=True) for c in currencies]
 
@@ -250,6 +270,45 @@ class PreTradeRiskGatekeeper:
         if usd_ccy is None:
             usd_ccy = CurrencyBalance(currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, param_source="ibkr")
             sim_currencies.insert(0, usd_ccy)
+
+        for pend in other_pending:
+            p_sym = pend.symbol.upper()
+            p_prof = market_data.get_profile(p_sym)
+            p_signed = pend.quantity if pend.side == OrderSide.BUY else -pend.quantity
+            p_px = pend.limit_price if (pend.limit_price and pend.limit_price > 0) else (p_prof.price or 0.0)
+            if p_px <= 0:
+                continue
+            if p_prof.asset_class == AssetClass.STK:
+                usd_ccy.cash_balance -= p_signed * p_px
+            p_exist = next((p for p in sim_positions if p.symbol == p_sym), None)
+            if p_exist is None:
+                sim_positions.append(
+                    Position(
+                        symbol=p_sym,
+                        asset_class=p_prof.asset_class,
+                        currency="USD",
+                        quantity=p_signed,
+                        avg_cost=p_px,
+                        market_price=p_px,
+                        beta=p_prof.effective_beta_neutral,
+                        beta_source=p_prof.beta_source,
+                        beta_conservative=p_prof.beta_conservative,
+                        atr_14=p_prof.atr_14,
+                        adv_usd=p_prof.adv_usd,
+                        spread_bps=p_prof.spread_bps,
+                        init_margin_rate=p_prof.init_margin_rate,
+                        maint_margin_rate=p_prof.maint_margin_rate,
+                        stop_loss_price=pend.stop_loss_price,
+                        data_sources=dict(p_prof.data_sources),
+                    )
+                )
+            else:
+                p_new_qty = p_exist.quantity + p_signed
+                if abs(p_new_qty) < 1e-6:
+                    sim_positions.remove(p_exist)
+                else:
+                    p_exist.quantity = p_new_qty
+                    p_exist.market_price = p_px
 
         if prof.asset_class == AssetClass.STK:
             usd_ccy.cash_balance -= signed_qty * ref_price
@@ -412,15 +471,22 @@ class PreTradeRiskGatekeeper:
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
             title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
-            # P0 防呆 A：賣超既有持股、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
+            # P0 防呆 A：賣超既有持股（含累計待核准委託）、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
             if is_oversell_to_short:
-                short_excess = abs(signed_qty) - existing_qty
+                remaining_long = max(0.0, float(effective_existing_qty))
+                short_excess = abs(signed_qty) - remaining_long
                 verdict = RiskVerdict.REJECT
-                max_safe_qty = float(existing_qty)
-                reasons.append(
-                    f"【賣超持股・誤轉放空攔截】目前僅持有 {existing_qty:g} 股 {prof.symbol}，賣出 {proposal.quantity:g} 股將超賣並反手放空 {short_excess:g} 股；"
-                    f"為避免誤下空單已攔截送單（若僅欲平倉，上限為 {existing_qty:g} 股）。"
-                )
+                max_safe_qty = remaining_long
+                if pending_same_sym_signed_qty != 0:
+                    reasons.append(
+                        f"【累計賣超・誤轉放空攔截】目前持有 {existing_qty:g} 股 {prof.symbol}，計入其他待核准委託 ({pending_same_sym_signed_qty:+g} 股) 後"
+                        f"剩餘可平倉部位僅 {remaining_long:g} 股；再賣出 {proposal.quantity:g} 股將累計超賣並反手放空 {short_excess:g} 股，已攔截送單。"
+                    )
+                else:
+                    reasons.append(
+                        f"【賣超持股・誤轉放空攔截】目前僅持有 {existing_qty:g} 股 {prof.symbol}，賣出 {proposal.quantity:g} 股將超賣並反手放空 {short_excess:g} 股；"
+                        f"為避免誤下空單已攔截送單（若僅欲平倉，上限為 {existing_qty:g} 股）。"
+                    )
             elif is_naked_short:
                 verdict = RiskVerdict.REJECT
                 max_safe_qty = 0.0
@@ -429,12 +495,13 @@ class PreTradeRiskGatekeeper:
                     f"為避免誤開無保護空倉已攔截送單。"
                 )
             elif is_overbuy_to_long:
-                long_excess = abs(signed_qty) - abs(existing_qty)
+                remaining_short = max(0.0, float(abs(effective_existing_qty))) if effective_existing_qty < 0 else 0.0
+                long_excess = abs(signed_qty) - remaining_short
                 verdict = RiskVerdict.REJECT
-                max_safe_qty = float(abs(existing_qty))
+                max_safe_qty = remaining_short
                 reasons.append(
-                    f"【回補超買・誤轉作多攔截】目前空單僅 {abs(existing_qty):g} 股 {prof.symbol}，買進 {proposal.quantity:g} 股將超買並反手作多 {long_excess:g} 股；"
-                    f"已攔截送單（若僅欲回補平倉，上限為 {abs(existing_qty):g} 股）。"
+                    f"【回補超買・誤轉作多攔截】目前可回補空單僅 {remaining_short:g} 股 {prof.symbol}，買進 {proposal.quantity:g} 股將超買並反手作多 {long_excess:g} 股；"
+                    f"已攔截送單（若僅欲回補平倉，上限為 {remaining_short:g} 股）。"
                 )
 
             # P0 防呆 B：停損價方向填反（買進停損 >= 參考價，或放空停損 <= 參考價）-> 一成立即觸發，強制紅燈攔截
@@ -714,3 +781,53 @@ class PreTradeRiskGatekeeper:
         if prof.asset_class == AssetClass.CASH:
             return float(math.floor(raw_max / 1000.0) * 1000.0)
         return float(math.floor(raw_max))
+
+
+def verify_order_before_execution(
+    broker: BrokerAdapter,
+    market_data: MarketDataProvider,
+    proposal: OrderProposal,
+    pending_orders: Optional[List[OrderProposal]] = None,
+    now: Optional[datetime] = None,
+    quote_max_age_seconds: float = 60.0,
+) -> Tuple[bool, str, Optional[PreTradeCheckResult]]:
+    """
+    架構級送出前終極防線：不論委託來自對話、風控頁或網格頁，按下「確認送出」時一律重跑完整
+    PreTradeRiskGatekeeper（以當下即時持倉＋報價＋其他待核准委託重新驗算），紅燈或資料不足即禁止送出。
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    if proposal.quote_received_at is not None:
+        q_ts = (
+            proposal.quote_received_at
+            if proposal.quote_received_at.tzinfo is not None
+            else proposal.quote_received_at.replace(tzinfo=timezone.utc)
+        )
+        card_age = max(0.0, (now_utc - q_ts).total_seconds())
+        if card_age > quote_max_age_seconds:
+            return (
+                False,
+                f"此委託草稿報價已過期（{card_age:.0f} 秒 > {quote_max_age_seconds:.0f} 秒），請先點擊「重新審查報價」。",
+                None,
+            )
+
+    latest_q = broker.get_quote(proposal.symbol)
+    gate = PreTradeRiskGatekeeper(quote_max_age_seconds=quote_max_age_seconds)
+    check = gate.evaluate(
+        broker=broker,
+        market_data=market_data,
+        proposal=proposal,
+        quote_override=latest_q,
+        now=now_utc,
+        pending_orders=pending_orders,
+    )
+    if check.verdict in (RiskVerdict.REJECT, RiskVerdict.UNAVAILABLE) or not check.submit_allowed:
+        reason_detail = "；".join(check.reasons) if check.reasons else check.submit_block_reason
+        return (
+            False,
+            f"送出前完整風控複檢攔截（{check.verdict.value}）：{reason_detail}",
+            check,
+        )
+    return True, "", check

@@ -837,16 +837,17 @@ def test_p0_round2_six_edge_cases() -> None:
     copilot = LiquidityGuardCopilot(provider="offline")
     gate = PreTradeRiskGatekeeper()
 
-    # 1. 「NVDA 現價 138，我想買進 20 股」必須解析為 20 股（不可誤抓 138 股）
+    # 1. 「NVDA 現價 138，我想買進 20 股」必須解析為 20 股（不可誤抓 138 股），且對話僅產出草稿不自動排單
     price_qty_res = copilot.chat("NVDA 現價 138，我想買進 20 股", broker_a, md)
     assert "BUY 20 NVDA" in price_qty_res.reply_markdown
     assert "BUY 138 NVDA" not in price_qty_res.reply_markdown
-    assert len(price_qty_res.staged_orders) == 1
-    assert price_qty_res.staged_orders[0].quantity == 20.0
+    assert price_qty_res.staged_orders == []
+    assert len(price_qty_res.draft_orders) == 1
+    assert price_qty_res.draft_orders[0].quantity == 20.0
 
-    # 2. 「CPI 公布前買進 30 股 TSLA」必須進入下單前守門員審查（並附帶總經跳空提示），不可只回總經分析
+    # 2. 「CPI 公布前買進 30 股 TSLA」必須進入下單前守門員試算（並附帶總經跳空提示），不可只回總經分析
     cpi_order_res = copilot.chat("CPI 公布前買進 30 股 TSLA", broker_a, md)
-    assert "下單前風控守門員裁決" in cpi_order_res.reply_markdown
+    assert "下單前風控守門員試算" in cpi_order_res.reply_markdown
     assert "BUY 30 TSLA" in cpi_order_res.reply_markdown
     assert "總經／事件跳空風險補充" in cpi_order_res.reply_markdown
     assert any("evaluate_pretrade_order" in str(tc) for tc in cpi_order_res.tool_calls_made)
@@ -888,12 +889,75 @@ def test_p0_round2_six_edge_cases() -> None:
     assert naked_short_chat.staged_orders == []
     assert "無持股放空攔截" in naked_short_chat.reply_markdown
 
-    # 5. 彈性否定句（「我沒有打算買進 10 股 AAPL」）不得產生買單
+    # 5. 彈性否定句（「我沒有打算買進 10 股 AAPL」）不得產生買單或草稿
     flex_neg_res = copilot.chat("我沒有打算買進 10 股 AAPL", broker_a, md)
     assert flex_neg_res.staged_orders == []
-    assert "下單前風控守門員裁決" not in flex_neg_res.reply_markdown
+    assert flex_neg_res.draft_orders == []
+    assert "下單前風控守門員試算" not in flex_neg_res.reply_markdown
 
     # 6. 正反問句（「你覺得要不要買 100 股 NVDA？」）不可因含有「不要買」而誤判為否定句，應正確審查 NVDA
     ask_res = copilot.chat("你覺得要不要買 100 股 NVDA？", broker_a, md)
-    assert "下單前風控守門員裁決" in ask_res.reply_markdown
+    assert "下單前風控守門員試算" in ask_res.reply_markdown
     assert "BUY 100 NVDA" in ask_res.reply_markdown
+
+
+# ======================================================================
+# 架構級雙重防線回歸測試：
+# 1. 聊天僅試算、列「我理解的是」、不自動排入待核准
+# 2. 賣壓不當賣出、持有200再買20抓20、不太想買屬否定
+# 3. 累計待核准重複賣出攔截 + 核准送出前終極複檢 (verify_order_before_execution)
+# ======================================================================
+def test_architectural_guards_dry_run_chat_and_final_execution_gate() -> None:
+    from core.risk_engine import verify_order_before_execution
+
+    md = MarketDataProvider(data_mode="demo")
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    copilot = LiquidityGuardCopilot(provider="offline")
+
+    # 1. 「賣壓很大，我想買進 20 股 NVDA」必須辨識為 BUY 20 NVDA（不可被「賣壓」誤判為 SELL）
+    r_sell_pressure = copilot.chat("賣壓很大，我想買進 20 股 NVDA", broker_a, md)
+    assert "我理解的是：`買進 (BUY)` ／ `NVDA` ／ `20 股`" in r_sell_pressure.reply_markdown
+    assert r_sell_pressure.staged_orders == []
+    assert len(r_sell_pressure.draft_orders) == 1
+    assert r_sell_pressure.draft_orders[0].side == OrderSide.BUY
+    assert r_sell_pressure.draft_orders[0].quantity == 20.0
+
+    # 2. 「我持有 200 股 NVDA，想再買進 20 股」必須解析為 BUY 20 NVDA（不可誤抓持有數 200）
+    r_hold_add = copilot.chat("我持有 200 股 NVDA，想再買進 20 股", broker_a, md)
+    assert "我理解的是：`買進 (BUY)` ／ `NVDA` ／ `20 股`" in r_hold_add.reply_markdown
+    assert r_hold_add.staged_orders == []
+    assert len(r_hold_add.draft_orders) == 1
+    assert r_hold_add.draft_orders[0].quantity == 20.0
+
+    # 3. 「我不太想買 10 股 TSLA」必須判為否定句，不得產出買單草稿
+    r_reluctant = copilot.chat("我不太想買 10 股 TSLA", broker_a, md)
+    assert r_reluctant.staged_orders == []
+    assert r_reluctant.draft_orders == []
+    assert "下單前風控守門員試算" not in r_reluctant.reply_markdown
+
+    # 4. 重複輸入「賣出 100 股 AAPL」（帳戶僅持有 100 股 AAPL）：
+    #    第一張草稿通過試算並由人工加入待核准後，第二張再試算必須計入待核准委託而紅燈攔截
+    r_sell_1 = copilot.chat("賣出 100 股 AAPL", broker_a, md, pending_orders=[])
+    assert len(r_sell_1.draft_orders) == 1
+    first_order = r_sell_1.draft_orders[0]
+
+    r_sell_2 = copilot.chat("賣出 100 股 AAPL", broker_a, md, pending_orders=[first_order])
+    assert r_sell_2.draft_orders == []
+    assert "累計賣超" in r_sell_2.reply_markdown
+
+    # 5. 送出前終極複檢：即使兩張 SELL 100 AAPL 同時存在於待核准佇列，
+    #    送出第一張（不計第二張）或第二張在第一張成交後再核准，都絕不可能繞過放空攔截
+    dup_order = first_order.model_copy(deep=True)
+    ok_dup, msg_dup, _ = verify_order_before_execution(broker_a, md, dup_order, pending_orders=[first_order])
+    assert ok_dup is False
+    assert "累計賣超" in msg_dup
+
+    # 執行第一張賣出 100 股 AAPL（持倉歸零）
+    ok_first, _, _ = verify_order_before_execution(broker_a, md, first_order, pending_orders=[])
+    assert ok_first is True
+    broker_a.execute_order(first_order)
+
+    # 再按核准送出第二張賣出 100 股 AAPL -> 必須以最新持倉 (0 股) 重跑風控並紅燈攔截！
+    ok_second, msg_second, _ = verify_order_before_execution(broker_a, md, dup_order, pending_orders=[])
+    assert ok_second is False
+    assert "無持股放空攔截" in msg_second

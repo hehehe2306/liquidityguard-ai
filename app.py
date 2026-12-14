@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.14.v12"
+APP_SCHEMA_VERSION = "2026.12.14.v13"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -65,6 +65,7 @@ from core.risk_engine import (
     PreTradeRiskGatekeeper,
     check_limit_price_collar,
     evaluate_quote_gate,
+    verify_order_before_execution,
 )
 from core.stress_tester import PortfolioStressTester
 
@@ -348,6 +349,15 @@ with st.sidebar:
             scen_to_reset = "scenario_a_balanced" if selected_scen == "custom_csv" else selected_scen
             st.session_state.mock_broker.load_scenario(scen_to_reset)
             st.session_state.pending_orders = []
+            st.session_state.gemini_prev_id = None
+            st.session_state.chat_messages = [
+                {
+                    "role": "assistant",
+                    "content": f"已重置 **{SCENARIO_DESCRIPTIONS[scen_to_reset].split('：')[0]}**，待核准委託與舊對話已一併清空。請輸入你的交易想法或點選上方快捷測試。",
+                    "provider": "系統提示",
+                    "tools": [],
+                }
+            ]
             st.rerun()
 
         with st.expander("📂 匯入自有持倉 CSV（支援 IBKR 報表）", expanded=False):
@@ -1129,44 +1139,79 @@ with tab_ai:
                         now_re = datetime.now(timezone.utc)
                         fresh_q = broker.get_quote(po.symbol)
                         re_gate = PreTradeRiskGatekeeper()
-                        fresh_check = re_gate.evaluate(broker, market_data, po, quote_override=fresh_q, now=now_re)
-                        if fresh_check.verdict != RiskVerdict.UNAVAILABLE and fresh_check.submit_allowed and fresh_check.reference_price:
+                        other_pending = [o for i, o in enumerate(st.session_state.pending_orders) if i != idx]
+                        fresh_check = re_gate.evaluate(
+                            broker,
+                            market_data,
+                            po,
+                            quote_override=fresh_q,
+                            now=now_re,
+                            pending_orders=other_pending,
+                        )
+                        if fresh_check.verdict not in (RiskVerdict.UNAVAILABLE, RiskVerdict.REJECT) and fresh_check.submit_allowed and fresh_check.reference_price:
                             po.limit_price = fresh_check.reference_price
                             po.quote_received_at = fresh_q.received_at if (fresh_q and fresh_q.received_at) else now_re
-                            st.toast(f"已更新 {po.symbol} 最新報價 (${po.limit_price:,.2f}) 並重置 60 秒時效！", icon="🔄")
+                            st.toast(f"已更新 {po.symbol} 最新報價 (${po.limit_price:,.2f}) 並通過完整風控複檢！", icon="🔄")
                         else:
-                            st.error(f"重新審查未通過：{fresh_check.submit_block_reason}")
+                            reason_msg = "；".join(fresh_check.reasons) if fresh_check.reasons else fresh_check.submit_block_reason
+                            st.error(f"重新審查未通過（{fresh_check.verdict.value}）：{reason_msg}")
                         st.rerun()
                 else:
                     approve_lbl = "✅ 確認送入 IBKR TWS" if summary.is_live_ib else "✅ 確認送出（模擬帳本）"
                     if oc2.button(approve_lbl, key=f"approve_ord_{idx}", type="primary", width="stretch"):
                         now_exec = datetime.now(timezone.utc)
-                        card_age = (
-                            max(0.0, (now_exec - (po.quote_received_at if po.quote_received_at.tzinfo else po.quote_received_at.replace(tzinfo=timezone.utc))).total_seconds())
-                            if po.quote_received_at
-                            else 999.0
+                        other_pending = [o for i, o in enumerate(st.session_state.pending_orders) if i != idx]
+                        ok_exec, blk_msg, _recheck = verify_order_before_execution(
+                            broker=broker,
+                            market_data=market_data,
+                            proposal=po,
+                            pending_orders=other_pending,
+                            now=now_exec,
                         )
-                        if card_age > 60.0:
-                            st.error(f"送出前時效複檢未通過：此委託草稿報價已過期 ({card_age:.0f}s > 60s)，請點擊「重新審查報價」。")
+                        if not ok_exec:
+                            st.error(blk_msg)
                         else:
-                            latest_q = broker.get_quote(po.symbol)
-                            ok_ev, ok_sub, blk_msg, _ = evaluate_quote_gate(
-                                summary.is_live_ib, summary.is_paper_account, summary.real_trading_blocked, latest_q
-                            )
-                            if not ok_ev or not ok_sub:
-                                st.error(f"送出前報價複檢未通過：{blk_msg}")
-                            else:
-                                fill_res = broker.execute_order(po)
-                                st.session_state.pending_orders.pop(idx)
-                                st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
-                                st.rerun()
+                            fill_res = broker.execute_order(po)
+                            st.session_state.pending_orders.pop(idx)
+                            st.toast(f"已送出委託：{fill_res['side']} {fill_res['quantity']} {fill_res['symbol']} ({fill_res['status']})", icon="✅")
+                            st.rerun()
                 if oc3.button("取消", key=f"cancel_ord_{idx}", width="stretch"):
                     st.session_state.pending_orders.pop(idx)
                     st.rerun()
 
-    for msg in st.session_state.chat_messages:
+    for msg_idx, msg in enumerate(st.session_state.chat_messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            drafts = msg.get("draft_orders") or []
+            if drafts:
+                for d_idx, d_ord in enumerate(drafts):
+                    d_side_zh = "買進" if d_ord.side == OrderSide.BUY else "賣出"
+                    d_stop_str = f"停損 ${d_ord.stop_loss_price:,.2f}" if d_ord.stop_loss_price else "無附帶停損"
+                    with st.container(border=True):
+                        dc1, dc2 = st.columns([3.0, 1.5])
+                        dc1.markdown(
+                            f"📋 **確認試算意圖**：`{d_side_zh} ({d_ord.side.value})` ｜ **`{d_ord.symbol}`** ｜ **`{d_ord.quantity:g} 股`** ＠ `${d_ord.limit_price or 0:,.2f}`（{d_stop_str}）"
+                        )
+                        if dc2.button(
+                            "➕ 確認無誤，加入待核准",
+                            key=f"stage_draft_{msg_idx}_{d_idx}",
+                            type="secondary",
+                            width="stretch",
+                        ):
+                            ok_stage, stage_blk, _chk = verify_order_before_execution(
+                                broker=broker,
+                                market_data=market_data,
+                                proposal=d_ord,
+                                pending_orders=st.session_state.pending_orders,
+                                now=datetime.now(timezone.utc),
+                            )
+                            if not ok_stage:
+                                st.error(stage_blk)
+                            else:
+                                st.session_state.pending_orders.append(d_ord)
+                                msg["draft_orders"] = [x for j, x in enumerate(drafts) if j != d_idx]
+                                st.toast(f"已加入待核准佇列：{d_side_zh} {d_ord.quantity:g} 股 {d_ord.symbol}", icon="📌")
+                                st.rerun()
             if msg.get("tools"):
                 with st.expander(f"🔍 查看調用的量化風控工具與精算數據 ({len(msg['tools'])} 次呼叫 · 來源：{msg.get('provider', '')})"):
                     for t_log in msg["tools"]:
@@ -1190,12 +1235,11 @@ with tab_ai:
                     chat_history=st.session_state.chat_messages[:-1],
                     previous_gemini_interaction_id=st.session_state.gemini_prev_id,
                     macro_provider=st.session_state.macro_provider,
+                    pending_orders=st.session_state.pending_orders,
                 )
             st.markdown(turn_res.reply_markdown)
             if turn_res.gemini_interaction_id:
                 st.session_state.gemini_prev_id = turn_res.gemini_interaction_id
-            if turn_res.staged_orders:
-                st.session_state.pending_orders.extend(turn_res.staged_orders)
 
         st.session_state.chat_messages.append(
             {
@@ -1203,6 +1247,7 @@ with tab_ai:
                 "content": turn_res.reply_markdown,
                 "provider": turn_res.provider_used,
                 "tools": turn_res.tool_calls_made,
+                "draft_orders": turn_res.draft_orders,
             }
         )
         st.rerun()
@@ -1282,7 +1327,14 @@ with tab_gate:
             limit_price=user_lmt if user_lmt > 0 else None,
             stop_loss_price=stop_val,
         )
-        check_res = gatekeeper.evaluate(broker, market_data, proposal_obj, quote_override=quote_preview, now=now_gate)
+        check_res = gatekeeper.evaluate(
+            broker,
+            market_data,
+            proposal_obj,
+            quote_override=quote_preview,
+            now=now_gate,
+            pending_orders=st.session_state.pending_orders,
+        )
 
         render_verdict_box(
             check_res.verdict,
