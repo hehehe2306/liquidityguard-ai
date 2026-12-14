@@ -754,6 +754,14 @@ with st.expander("👋 第一次使用看不懂？點此看 30 秒操作導覽�
             st.session_state.mock_broker.load_scenario("scenario_b_high_leverage")
             st.session_state.pending_orders = []
             st.session_state.gemini_prev_id = None
+            st.session_state.chat_messages = [
+                {
+                    "role": "assistant",
+                    "content": "已切換至 **劇本 B【高槓桿科技股集中帳戶（模擬）】**，舊帳戶對話已清空。請點選下方快捷測試或輸入風控問題。",
+                    "provider": "系統提示",
+                    "tools": [],
+                }
+            ]
             st.toast("已切換為劇本 B（高槓桿科技股帳戶），歡迎到 Tab 1 / Tab 3 / Tab 4 體驗紅燈預警！", icon="🚀")
             st.rerun()
 
@@ -788,7 +796,7 @@ if summary.distance_to_liquidation_pct is None:
     dist_str = "超出簡化模型"
     dist_cls = "sub-warn"
 elif summary.distance_to_liquidation_pct >= 95.0:
-    dist_str = "無強平風險 (>95%)"
+    dist_str = "簡化模型下 >95%"
     dist_cls = "sub-good"
 else:
     dist_str = f"SPY -{summary.distance_to_liquidation_pct:.1f}%"
@@ -1027,11 +1035,11 @@ with st.expander(
 # ----------------------------------------------------------------------
 tab_ai, tab_gate, tab_grid, tab_stress, tab_fx = st.tabs(
     [
-        "🤖 AI 風控助理對話 & 審批",
-        "🚦 下單前風控守門員 (What-If)",
-        "🕸️ 美股動態網格 + 破網停損",
-        "🌐 總經・事件日曆 & 壓力測試",
-        "💱 外匯保證金 & 跨幣別水位",
+        "🤖 AI 審批",
+        "🚦 下單守門",
+        "🕸️ 網格破網",
+        "🌐 總經壓測",
+        "💱 外匯跨幣",
     ]
 )
 
@@ -1535,7 +1543,11 @@ with tab_stress:
     macro_provider: MacroContextProvider = st.session_state.macro_provider
     macro_snap = macro_provider.get_snapshot(market_data.data_mode)
 
-    st.markdown("#### 🌐 五大總經支柱即時看板（通膨利率 · 就業成長 · 債市信用 · 美元匯率 · 聯準會流動性）")
+    macro_heading = {
+        "live": "#### 🌐 五大總經支柱即時看板（NY Fed · FRED · Yahoo 聯網數據）",
+        "custom": "#### 🌐 五大總經支柱看板（手動自訂假設）",
+    }.get(market_data.data_mode, "#### 🌐 五大總經支柱看板（示範基準資料・非即時報價）")
+    st.markdown(macro_heading)
 
     def _fmt_macro_delta(key: str, suffix: str = "", scale: float = 1.0, decimals: int = 2) -> tuple[str, str]:
         deltas_map = getattr(macro_snap, "deltas", None) or {}
@@ -1627,7 +1639,7 @@ with tab_stress:
     cards_html = "".join(
         f"<div class='kpi-card' style='padding:12px 14px;'>"
         f"<div class='kpi-label' style='font-size:0.78rem; white-space:normal;'>{html.escape(title)}</div>"
-        f"<div class='kpi-val' style='font-size:1.30rem; margin:4px 0 3px; white-space:nowrap;'>{html.escape(val)}</div>"
+        f"<div class='kpi-val' style='font-size:clamp(1.02rem, 1.3vw, 1.25rem); margin:4px 0 3px; white-space:normal; word-break:break-word; line-height:1.25;'>{html.escape(val)}</div>"
         f"<div class='kpi-sub {d_cls}' style='font-size:0.76rem; white-space:normal;'>{html.escape(d_txt)}</div>"
         f"<div style='font-size:0.71rem; color:#94a3b8; margin-top:3px; white-space:normal;'>{html.escape(src_txt)}</div>"
         f"</div>"
