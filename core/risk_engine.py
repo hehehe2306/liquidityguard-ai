@@ -232,13 +232,14 @@ class PreTradeRiskGatekeeper:
         else:
             liq_grade = "無法評估 (缺成交量或價差)"
 
-        # 2. 判斷此委託是否屬於「減倉降險單」或「賣超持股誤轉放空」
+        # 2. 判斷此委託是否屬於「減倉降險單」、「賣超持股誤轉放空」或「無持股直接放空」
         existing = next((p for p in positions if p.symbol == prof.symbol), None)
         existing_qty = existing.quantity if existing else 0.0
         is_reducing_position = (existing_qty > 0 and signed_qty < 0 and abs(signed_qty) <= existing_qty) or (
             existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(existing_qty)
         )
         is_oversell_to_short = existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > existing_qty
+        is_naked_short = existing_qty == 0 and signed_qty < 0 and prof.asset_class == AssetClass.STK
         is_overbuy_to_long = existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > abs(existing_qty)
 
         # 3. 模擬下單後持倉與保證金（優先呼叫真實 IB whatIfOrder API，否則本地官方基準＋增減量）
@@ -411,7 +412,7 @@ class PreTradeRiskGatekeeper:
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
             title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
-            # P0 防呆 A：賣超既有持股導致意外反手放空（或空單回補超買）-> 強制紅燈攔截並將安全上限壓回平倉數量
+            # P0 防呆 A：賣超既有持股、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
             if is_oversell_to_short:
                 short_excess = abs(signed_qty) - existing_qty
                 verdict = RiskVerdict.REJECT
@@ -419,6 +420,13 @@ class PreTradeRiskGatekeeper:
                 reasons.append(
                     f"【賣超持股・誤轉放空攔截】目前僅持有 {existing_qty:g} 股 {prof.symbol}，賣出 {proposal.quantity:g} 股將超賣並反手放空 {short_excess:g} 股；"
                     f"為避免誤下空單已攔截送單（若僅欲平倉，上限為 {existing_qty:g} 股）。"
+                )
+            elif is_naked_short:
+                verdict = RiskVerdict.REJECT
+                max_safe_qty = 0.0
+                reasons.append(
+                    f"【無持股放空攔截】目前帳戶未持有 {prof.symbol}（0 股），直接賣出 {proposal.quantity:g} 股將構成新開空單（放空虧損理論無上限）；"
+                    f"為避免誤開無保護空倉已攔截送單。"
                 )
             elif is_overbuy_to_long:
                 long_excess = abs(signed_qty) - abs(existing_qty)

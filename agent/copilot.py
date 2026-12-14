@@ -285,6 +285,56 @@ class LiquidityGuardCopilot:
     # ------------------------------------------------------------------
     # 3. 內建確定性規則引擎（無 API Key 或選擇離線模式時執行，明確標示為「規則引擎（非 AI）」）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_negated_trade_intent(user_message: str) -> bool:
+        """判斷使用者是否表達「否定交易意圖」或「純資訊查詢」，同時避免把正反問句誤判為否定。"""
+        # 先移除正反問句（例如「要不要」「該不該」「能不能」），避免「要不要買」命中「不要買」
+        cleaned = re.sub(
+            r"(?:要不要|該不該|能不能|可不可以|適不適合|值不值得|行不行|好不好|願不願意|會不會|想不想)",
+            "",
+            user_message,
+        )
+        pure_info_phrases = ("只想知道", "只要看", "只需看", "先看目前", "單純查詢", "只是想問")
+        if any(p in cleaned for p in pure_info_phrases):
+            return True
+        neg_pattern = (
+            r"(?:並?不|沒|沒有|無|別|勿|切勿|暫不|先不|不曾|從不|絕不)"
+            r"(?:打算|計劃|計畫|準備|想要|想|要|會|去|考慮)?"
+            r"\s*(?:買進|買入|買|賣出|賣|加碼|下單|開倉|做多|做空|進場|追價)"
+        )
+        return bool(re.search(neg_pattern, cleaned))
+
+    @staticmethod
+    def _extract_trade_quantity(user_message: str) -> Optional[float]:
+        """從自然語言訊息中優先解析『委託股數』，避免誤抓現價／限價／停損價等數字。"""
+        text = user_message.replace(",", "")
+        # 1. 優先抓明確帶「股 / 張 / shares」單位的數字（如「現價 138，我想買進 20 股」-> 20）
+        m_unit = re.search(r"(\d+(?:\.\d+)?)\s*(?:股|張|shares?|shs?)", text, re.IGNORECASE)
+        if m_unit:
+            return float(m_unit.group(1))
+        # 2. 次優先抓緊接在交易動詞後的數字（如「買進 30 TSLA」或「BUY 50 NVDA」）
+        m_verb = re.search(
+            r"(?:買進|買入|買|賣出|賣|加碼|減倉|做多|做空|開倉|平倉|BUY|SELL)\s*(\d+(?:\.\d+)?)",
+            text,
+            re.IGNORECASE,
+        )
+        if m_verb:
+            return float(m_verb.group(1))
+        # 3. 最後才過濾掉明顯屬於價格、年份或百分比的數字
+        price_prefix = re.compile(
+            r"(?:現價|市價|價格|限價|停損價?|目標價|均價|成本價?|跌到?|漲到?|@|＠|\$|US\$)\s*$",
+            re.IGNORECASE,
+        )
+        for m in re.finditer(r"\d+(?:\.\d+)?", text):
+            prefix = text[max(0, m.start() - 8) : m.start()]
+            suffix = text[m.end() : m.end() + 2]
+            if price_prefix.search(prefix):
+                continue
+            if suffix.startswith(("%", "％", "倍", "年", "月", "日", "元")):
+                continue
+            return float(m.group(0))
+        return None
+
     def _run_offline_smart_cro(self, user_message: str, executor: AgentToolExecutor) -> CopilotTurnResponse:
         msg_upper = user_message.upper()
         snap = json.loads(executor.execute("get_ibkr_account_snapshot", {}))
@@ -296,10 +346,17 @@ class LiquidityGuardCopilot:
                 detected_symbol = known_sym
                 break
         if detected_symbol is None:
-            m_sym = re.search(r"\b([A-Z]{2,5}(?:\.[A-Z]{3})?)\b", msg_upper)
-            if m_sym and m_sym.group(1) not in {"IB", "IBKR", "USD", "TWD", "JPY", "EUR", "ATR", "SPY", "NLV", "SMA", "BUY", "SELL"}:
-                detected_symbol = m_sym.group(1)
-            elif "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
+            _non_ticker_tokens = {
+                "IB", "IBKR", "USD", "TWD", "JPY", "EUR", "ATR", "SPY", "NLV", "SMA",
+                "BUY", "SELL", "CPI", "FOMC", "PCE", "GDP", "NFP", "VIX", "DXY", "FED",
+                "QT", "QE", "HY", "ETF", "FX", "TWS", "STP", "LMT", "MKT",
+            }
+            for m_sym in re.finditer(r"\b([A-Z]{2,5}(?:\.[A-Z]{3})?)\b", msg_upper):
+                tok = m_sym.group(1)
+                if tok not in _non_ticker_tokens:
+                    detected_symbol = tok
+                    break
+            if detected_symbol is None and "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
                 detected_symbol = "SPY"
 
         verdict_badges = {
@@ -309,15 +366,21 @@ class LiquidityGuardCopilot:
             "UNAVAILABLE": "⚪ 資料不足停用",
         }
 
-        # 情境 M：五大總經支柱、股市價格傳導與未來財報／會議日曆
-        if any(
-            k in user_message
-            for k in [
-                "總經", "經濟", "升息", "殖利率", "VIX", "vix", "美元指數", "DXY", "CPI", "通膨",
-                "套利", "傳導", "2022", "2024", "財報", "會議", "FOMC", "日曆", "行程",
-                "非農", "失業率", "利差", "信用", "縮表", "QT", "QE",
-            ]
-        ):
+        _macro_keywords = (
+            "總經", "經濟", "升息", "殖利率", "VIX", "vix", "美元指數", "DXY", "CPI", "通膨",
+            "套利", "傳導", "2022", "2024", "財報", "會議", "FOMC", "日曆", "行程",
+            "非農", "失業率", "利差", "信用", "縮表", "QT", "QE",
+        )
+        _trade_verbs = ("買", "賣", "加碼", "追", "做多", "做空", "開倉", "下單", "BUY", "SELL")
+        has_macro_kw = any(k in user_message for k in _macro_keywords)
+        is_negated_or_info_only = self._is_negated_trade_intent(user_message)
+        has_trade_verb = any(k in user_message for k in _trade_verbs)
+        detected_qty = self._extract_trade_quantity(user_message)
+        # 若使用者同時提及總經事件與明確交易委託（例如「CPI 公布前買進 30 股 TSLA」），優先進入下單前守門員審查並附帶事件跳空提示
+        has_affirmative_trade = (not is_negated_or_info_only) and has_trade_verb and (detected_qty is not None)
+
+        # 情境 M：五大總經支柱、股市價格傳導與未來財報／會議日曆（僅在非明確下單指令時單獨觸發）
+        if has_macro_kw and not has_affirmative_trade:
             macro_res = json.loads(executor.execute("get_macro_market_context", {}))
             ms = macro_res["macro_snapshot"]
             upcoming = macro_res.get("upcoming_events", [])
@@ -454,20 +517,11 @@ class LiquidityGuardCopilot:
                 staged_orders=executor.staged_orders,
             )
 
-        # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員（P0 修正：先排除否定句與純查詢，且未給股數絕不自行捏造 150 股排單！）
-        _negation_phrases = (
-            "不想買", "不要買", "不買", "別買", "沒要買", "沒有要買", "不打算買", "先不買", "暫不買",
-            "不想賣", "不要賣", "不賣", "別賣", "沒要賣", "沒有要賣", "不打算賣", "先不賣", "暫不賣",
-            "不要下單", "不下單", "不想下單", "只想知道", "只要看", "只需看", "先看目前",
-        )
-        is_negated_or_info_only = any(p in user_message for p in _negation_phrases)
-        if (not is_negated_or_info_only) and any(
-            k in user_message for k in ["買", "賣", "加碼", "追", "做多", "做空", "開倉", "下單", "BUY", "SELL"]
-        ):
+        # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員（排除否定句與純查詢，並正確解析股數且未給股數不捏造排單）
+        if (not is_negated_or_info_only) and has_trade_verb:
             sym = detected_symbol or "NVDA"
             side = "SELL" if any(k in user_message for k in ["賣", "減倉", "做空", "平倉", "SELL"]) else "BUY"
-            nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", user_message.replace(",", ""))]
-            if not nums:
+            if detected_qty is None or detected_qty <= 0:
                 return CopilotTurnResponse(
                     reply_markdown=(
                         f"### ℹ️ 請提供明確委託數量以進行下單前檢核\n\n"
@@ -480,7 +534,7 @@ class LiquidityGuardCopilot:
                     tool_calls_made=executor.audit_logs,
                     staged_orders=[],
                 )
-            qty = nums[0]
+            qty = detected_qty
             check = json.loads(
                 executor.execute("evaluate_pretrade_order", {"symbol": sym, "side": side, "quantity": qty})
             )
@@ -546,6 +600,19 @@ class LiquidityGuardCopilot:
             ]
             for r in check["reasons"] + check["recommendations"]:
                 lines.append(f"- {r}")
+            if has_macro_kw:
+                macro_res = json.loads(executor.execute("get_macro_market_context", {}))
+                upcoming = macro_res.get("upcoming_events", [])
+                lines.append("")
+                lines.append("#### 📅 總經／事件跳空風險補充")
+                lines.append(
+                    f"- 目前總經環境判讀：`{macro_res.get('macro_snapshot', {}).get('regime_label', '未定')}`；重大數據／財報公布前後可能出現 3.5x–4.5x ATR 隔夜跳空，停損單實際成交價可能產生顯著滑價。"
+                )
+                for ev in upcoming[:2]:
+                    wd_str = f" {ev.get('weekday_zh', '')}" if ev.get("weekday_zh") else ""
+                    lines.append(
+                        f"- 近期事件：**`D-{ev.get('days_until', '?')}` ({ev['event_date']}{wd_str})** {ev['title']}（預期跳空 `{ev['expected_gap_atr_mult']:.1f}x ATR`）"
+                    )
             if executor.staged_orders:
                 so = executor.staged_orders[-1]
                 adj_label = "調整後委託單" if so.quantity < qty else "待核准委託單"

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.14.v11"
+APP_SCHEMA_VERSION = "2026.12.14.v12"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",

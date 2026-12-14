@@ -824,3 +824,76 @@ def test_p0_gatekeeper_negation_inverted_stop_and_oversell_guards() -> None:
     # 4. 示範帳本美元融資利率統一為 5.39%（與總經頁 EFFR 3.89% + 1.50% 一致）
     usd_c = next(c for c in broker_a.get_currency_balances() if c.currency == "USD")
     assert usd_c.borrow_apr == pytest.approx(0.0539, abs=1e-4)
+
+
+# ======================================================================
+# 實測第二輪 6 項邊界條件回歸測試：
+# 1. 價量並存不誤抓價格為股數  2. 總經+下單優先走守門員  3. IBKR 主從停損單 parentId
+# 4. 零持股賣出攔截放空        5. 彈性否定句不漏網        6. 正反問句不誤判為否定
+# ======================================================================
+def test_p0_round2_six_edge_cases() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    copilot = LiquidityGuardCopilot(provider="offline")
+    gate = PreTradeRiskGatekeeper()
+
+    # 1. 「NVDA 現價 138，我想買進 20 股」必須解析為 20 股（不可誤抓 138 股）
+    price_qty_res = copilot.chat("NVDA 現價 138，我想買進 20 股", broker_a, md)
+    assert "BUY 20 NVDA" in price_qty_res.reply_markdown
+    assert "BUY 138 NVDA" not in price_qty_res.reply_markdown
+    assert len(price_qty_res.staged_orders) == 1
+    assert price_qty_res.staged_orders[0].quantity == 20.0
+
+    # 2. 「CPI 公布前買進 30 股 TSLA」必須進入下單前守門員審查（並附帶總經跳空提示），不可只回總經分析
+    cpi_order_res = copilot.chat("CPI 公布前買進 30 股 TSLA", broker_a, md)
+    assert "下單前風控守門員裁決" in cpi_order_res.reply_markdown
+    assert "BUY 30 TSLA" in cpi_order_res.reply_markdown
+    assert "總經／事件跳空風險補充" in cpi_order_res.reply_markdown
+    assert any("evaluate_pretrade_order" in str(tc) for tc in cpi_order_res.tool_calls_made)
+
+    # 3. LiveIBAdapter 主從停損單 (Bracket Order) 必須設定 parent.transmit=False、child.parentId=parent.orderId、child.transmit=True
+    from core.ib_live_adapter import LiveIBAdapter
+    from core.models import OrderType
+
+    live = LiveIBAdapter(md)
+    prop_with_stop = OrderProposal(
+        symbol="NVDA",
+        side=OrderSide.BUY,
+        quantity=20,
+        order_type=OrderType.LMT,
+        limit_price=135.0,
+        stop_loss_price=125.0,
+    )
+    parent_ord, stop_ord = live._build_bracket_orders(prop_with_stop, parent_order_id=9001)
+    assert parent_ord.orderId == 9001
+    assert parent_ord.transmit is False
+    assert stop_ord is not None
+    assert stop_ord.parentId == 9001
+    assert stop_ord.transmit is True
+    assert stop_ord.action == "SELL"
+    assert stop_ord.auxPrice == pytest.approx(125.0)
+
+    # 4. 沒有持股也能賣出（「賣出 50 股 TSLA」，Scenario A 持有 0 股 TSLA）必須紅燈攔截且不得排單
+    naked_short_res = gate.evaluate(
+        broker_a,
+        md,
+        OrderProposal(symbol="TSLA", side=OrderSide.SELL, quantity=50),
+    )
+    assert naked_short_res.verdict == RiskVerdict.REJECT
+    assert naked_short_res.submit_allowed is False
+    assert naked_short_res.max_safe_quantity == 0.0
+    assert any("無持股放空攔截" in r for r in naked_short_res.reasons)
+
+    naked_short_chat = copilot.chat("賣出 50 股 TSLA", broker_a, md)
+    assert naked_short_chat.staged_orders == []
+    assert "無持股放空攔截" in naked_short_chat.reply_markdown
+
+    # 5. 彈性否定句（「我沒有打算買進 10 股 AAPL」）不得產生買單
+    flex_neg_res = copilot.chat("我沒有打算買進 10 股 AAPL", broker_a, md)
+    assert flex_neg_res.staged_orders == []
+    assert "下單前風控守門員裁決" not in flex_neg_res.reply_markdown
+
+    # 6. 正反問句（「你覺得要不要買 100 股 NVDA？」）不可因含有「不要買」而誤判為否定句，應正確審查 NVDA
+    ask_res = copilot.chat("你覺得要不要買 100 股 NVDA？", broker_a, md)
+    assert "下單前風控守門員裁決" in ask_res.reply_markdown
+    assert "BUY 100 NVDA" in ask_res.reply_markdown

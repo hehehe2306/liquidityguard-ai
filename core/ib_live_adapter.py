@@ -235,6 +235,33 @@ class LiveIBAdapter(BrokerAdapter):
             return StopOrder(action, qty, proposal.limit_price)
         return MarketOrder(action, qty)
 
+    def _build_bracket_orders(
+        self,
+        proposal: OrderProposal,
+        parent_order_id: Optional[int] = None,
+    ):
+        """建立 IBKR 主從委託單 (Bracket Order)：
+        當附帶停損價時，設定 parent.transmit = False 與 child.parentId = parent.orderId、child.transmit = True，
+        確保停損單嚴格綁定主單，不會在主單未成交時獨立觸發。
+        """
+        from ib_async import StopOrder  # type: ignore
+
+        parent_order = self._build_order(proposal)
+        if parent_order_id is not None:
+            parent_order.orderId = int(parent_order_id)
+
+        if proposal.stop_loss_price and proposal.stop_loss_price > 0:
+            parent_order.transmit = False
+            reverse_action = "SELL" if proposal.side == OrderSide.BUY else "BUY"
+            stop_order = StopOrder(reverse_action, proposal.quantity, proposal.stop_loss_price)
+            stop_order.parentId = int(parent_order.orderId)
+            stop_order.transmit = True
+            stop_order.tif = "GTC"
+            return parent_order, stop_order
+
+        parent_order.transmit = True
+        return parent_order, None
+
     def get_quote(self, symbol: str) -> Optional[Quote]:
         """從 IBKR 取得單一標的報價、報價類型 (1~4) 與交易時段狀態；received_at 記本程式收到時間。"""
         if not self.is_connected:
@@ -616,18 +643,21 @@ class LiveIBAdapter(BrokerAdapter):
             raise PermissionError(
                 f"偵測到非 D 開頭之真實帳戶 ({self._account_id})，系統已強制鎖定所有送單功能以保護實盤資金。"
             )
-        from ib_async import StopOrder  # type: ignore
-
         async def _do_exec():
             contract = self._build_contract(proposal.symbol, proposal.asset_class)
             await self._ib.qualifyContractsAsync(contract)
-            parent_order = self._build_order(proposal)
+
+            has_stop = bool(proposal.stop_loss_price and proposal.stop_loss_price > 0)
+            parent_id = int(self._ib.client.getReqId()) if has_stop else None
+            parent_order, stop_order = self._build_bracket_orders(proposal, parent_order_id=parent_id)
             trade = self._ib.placeOrder(contract, parent_order)
 
             stop_trade = None
-            if proposal.stop_loss_price and proposal.stop_loss_price > 0:
-                reverse_action = "SELL" if proposal.side == OrderSide.BUY else "BUY"
-                stop_order = StopOrder(reverse_action, proposal.quantity, proposal.stop_loss_price)
+            if stop_order is not None:
+                # 確保子單 parentId 與實際送出之主單 orderId 完全一致
+                actual_parent_id = int(getattr(trade.order, "orderId", 0) or parent_order.orderId or 0)
+                if actual_parent_id > 0:
+                    stop_order.parentId = actual_parent_id
                 stop_trade = self._ib.placeOrder(contract, stop_order)
 
             await asyncio.sleep(0.5)
@@ -645,6 +675,7 @@ class LiveIBAdapter(BrokerAdapter):
         }
         if stop_trade is not None:
             res_dict["stop_order_id"] = int(getattr(stop_trade.order, "orderId", 0) or 0)
+            res_dict["stop_parent_id"] = int(getattr(stop_trade.order, "parentId", 0) or 0)
         return res_dict
 
     def execute_fx_conversion(self, from_currency: str, to_currency: str, to_amount: float) -> Dict[str, str | float]:
