@@ -380,6 +380,9 @@ class StressScenarioRow(BaseModel):
     # 第 3 項：有持倉缺 Beta 時，分別以下限 0.0（假設不為負）與樣本內參考上限計算區間，守門判定取較差端警示
     cushion_pct_neutral: Optional[float] = None
     cushion_pct_conservative: Optional[float] = None
+    # 經濟面 → 強平線瀑布拆解欄位（恆等式：baseline_el + portfolio_pnl + fx_impact + margin_change_impact == projected_excess_liquidity）
+    baseline_excess_liquidity: float = 0.0
+    margin_change_impact_usd: float = 0.0
 
 
 class DeleveragingAction(BaseModel):

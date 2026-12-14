@@ -749,3 +749,29 @@ def test_intraday_alert_monitor_rules_and_formatting() -> None:
         now_utc=sat_closed,
     )
     assert ok_closed is False and "暫停" in reason_closed
+
+
+# ======================================================================
+# 經濟面 → 帳戶強平瀑布拆解恆等式驗證（基準 + 股市 + 匯率 + 保證金變動 == 壓力後剩餘）
+# ======================================================================
+def test_stress_waterfall_accounting_identity() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
+    tester = PortfolioStressTester(target_min_cushion_pct=15.0)
+    rep = tester.run_stress_test(
+        broker_b,
+        custom_spy_shock_pct=-25.0,
+        custom_margin_hike_mult=1.4,
+        custom_fx_shock_pct=12.0,
+    )
+    wf = rep.scenarios[-1]
+    reconstructed = (
+        wf.baseline_excess_liquidity
+        + wf.projected_portfolio_pnl_usd
+        + wf.projected_fx_impact_usd
+        + wf.margin_change_impact_usd
+    )
+    assert reconstructed == pytest.approx(wf.projected_excess_liquidity, abs=0.1)
+    assert wf.projected_portfolio_pnl_usd < 0
+    assert wf.projected_fx_impact_usd < 0
+    assert wf.projected_excess_liquidity < 0  # 高槓桿劇本 B 在 2022 升息情境下跌破 $0 強平線

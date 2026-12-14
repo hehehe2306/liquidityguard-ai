@@ -345,6 +345,9 @@ class PortfolioStressTester:
             status = RiskVerdict.PASS
             detail = "🟢 安全充裕"
 
+        base_el = summary.equity_with_loan - official_base_mmr
+        margin_change_impact = -(stressed_mmr - official_base_mmr)
+
         return StressScenarioRow(
             scenario_label=label,
             spy_shock_pct=spy_shock_pct,
@@ -360,6 +363,8 @@ class PortfolioStressTester:
             status=status,
             status_detail=detail,
             margin_calibration_factor=round(calib_factor, 6),
+            baseline_excess_liquidity=round(base_el, 2),
+            margin_change_impact_usd=round(margin_change_impact, 2),
         )
 
     def _build_deleveraging_plan(

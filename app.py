@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.12.v9"
+APP_SCHEMA_VERSION = "2026.12.14.v10"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -1756,6 +1756,73 @@ with tab_stress:
 
     for note in stress_rep.summary_notes:
         st.info(note)
+
+    # 經濟面 → 帳戶強平「互動瀑布拆解圖」（Macro-to-Margin Waterfall Chart）
+    wf_row = stress_rep.scenarios[-1]
+    wf_base = float(getattr(wf_row, "baseline_excess_liquidity", summary.excess_liquidity))
+    wf_eq = float(wf_row.projected_portfolio_pnl_usd)
+    wf_fx = float(wf_row.projected_fx_impact_usd)
+    wf_mmr = float(getattr(wf_row, "margin_change_impact_usd", -(wf_row.projected_maint_margin - summary.maint_margin_req)))
+    wf_final = float(wf_row.projected_excess_liquidity)
+    wf_title_tag = active_ev.name if active_ev is not None else f"自訂情境 (SPY {custom_spy:+.0f}% / 保證金 x{custom_mh:.2f} / 匯率 -{custom_fx_s:.0f}%)"
+
+    def _fmt_wf_val(v: float, signed: bool = True) -> str:
+        if signed:
+            return f"+${v:,.0f}" if v >= 0 else f"-${abs(v):,.0f}"
+        return f"${v:,.0f}" if v >= 0 else f"-${abs(v):,.0f}"
+
+    fig_wf = go.Figure(
+        go.Waterfall(
+            name="超額流動性傳導",
+            orientation="v",
+            measure=["absolute", "relative", "relative", "relative", "total"],
+            x=[
+                "目前基準<br>超額流動性",
+                "① 股市衝擊<br>(SPY × Beta)",
+                "② 強美元匯損<br>(非美現金抵押)",
+                "③ 保證金變動<br>(IBKR MMR)",
+                "壓力後剩餘<br>超額流動性",
+            ],
+            textposition="outside",
+            text=[
+                _fmt_wf_val(wf_base, signed=False),
+                _fmt_wf_val(wf_eq, signed=True),
+                _fmt_wf_val(wf_fx, signed=True),
+                _fmt_wf_val(wf_mmr, signed=True),
+                _fmt_wf_val(wf_final, signed=False),
+            ],
+            y=[wf_base, wf_eq, wf_fx, wf_mmr, wf_final],
+            connector={"line": {"color": "rgba(148, 163, 184, 0.45)", "width": 1.5, "dash": "dot"}},
+            decreasing={"marker": {"color": "#ef4444"}},
+            increasing={"marker": {"color": "#10b981"}},
+            totals={"marker": {"color": "#38bdf8" if wf_final > 0 else "#dc2626"}},
+        )
+    )
+    fig_wf.add_hline(
+        y=0,
+        line_dash="dash",
+        line_color="#ef4444",
+        line_width=2,
+        annotation_text="IBKR 盤中自動平倉線 ($0 Excess Liquidity)",
+        annotation_position="bottom right",
+        annotation_font_color="#fca5a5",
+    )
+    fig_wf.update_layout(
+        title=dict(
+            text=f"🌊 經濟面 → 帳戶強平傳導瀑布拆解圖：{wf_title_tag}",
+            y=0.96,
+            x=0.01,
+            xanchor="left",
+            font=dict(size=15),
+        ),
+        height=390,
+        margin=dict(l=24, r=24, t=72, b=32),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(15,23,42,0.5)",
+        yaxis=dict(title="超額流動性 (USD)", tickprefix="$", gridcolor="rgba(148,163,184,0.15)"),
+        showlegend=False,
+    )
+    st.plotly_chart(fig_wf, width="stretch")
 
     def _fmt_cushion_cell(row) -> str:
         if (
