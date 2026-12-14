@@ -688,6 +688,49 @@ if summary.real_trading_blocked:
     )
 
 # ----------------------------------------------------------------------
+# 新手 30 秒導覽與白話字典（回應試用者回饋：降低第一次開啟的理解門檻）
+# ----------------------------------------------------------------------
+with st.expander("👋 第一次使用看不懂？30 秒快速看懂本系統（操作步驟 ＋ 白話名詞字典）", expanded=True):
+    st.markdown(
+        "**一句話說明**：這是一個「**美股下單前的安全檢查站**」。在盈透證券 (IBKR) 融資買股、開網格或換外幣前，"
+        "幫你先算清楚「會不會跌到一半被券商盤中強制砍倉」。**目前為模擬環境，怎麼點都不會花到真錢，請放心體驗！**"
+    )
+    g1, g2, g3 = st.columns(3)
+    g1.markdown(
+        "**① 先選一個體驗情境**\n"
+        "- 預設是安全的「劇本 A」；想看系統怎麼擋下危險下單，建議切到「**劇本 B（高槓桿）**」。\n"
+        "- 也可從左側欄上傳自己的 CSV 持股。"
+    )
+    g2.markdown(
+        "**② 先看下方 3 個關鍵數字**\n"
+        "- **超額流動性**：距離被強制砍倉還剩多少美元緩衝（`<= $0` 隨時平倉）。\n"
+        "- **IB Cushion**：緩衝佔淨值比例（`<15%` 黃燈、`<10%` 紅燈）。\n"
+        "- **未設停損持倉**：忘記掛停損單的股票。"
+    )
+    g3.markdown(
+        "**③ 挑一個分頁玩玩看**\n"
+        "- **Tab 1**：點快捷鍵問 AI「買這筆安不安全」。\n"
+        "- **Tab 3**：看網格會不會還沒停損就先爆倉。\n"
+        "- **Tab 4**：看五大總經、台北時間日曆與**經濟面→強平瀑布圖**。"
+    )
+    st.markdown(
+        "<div style='background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:8px 12px;font-size:0.84rem;color:#cbd5e1;margin-top:4px;'>"
+        "📖 <b>專有名詞一句話白話翻譯：</b>"
+        "<code>Beta 槓桿</code> = 考慮股價劇烈波動後的真實槓桿（NVDA 波動約大盤 2 倍，買 1 倍等於扛 2 倍風險） ｜ "
+        "<code>ATR(14)</code> = 過去 14 天平均每天震盪幾美元（常用 2×ATR 設停損） ｜ "
+        "<code>MMR</code> = 券商規定至少要留著的最低保證金"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    if (not summary.is_live_ib) and st.session_state.mock_broker.scenario_key != "scenario_b_high_leverage":
+        if st.button("🚀 一鍵切換「劇本 B（高槓桿帳戶）」體驗紅燈攔截與瀑布圖", key="quick_switch_scen_b_btn"):
+            st.session_state.mock_broker.load_scenario("scenario_b_high_leverage")
+            st.session_state.pending_orders = []
+            st.session_state.gemini_prev_id = None
+            st.toast("已切換為劇本 B（高槓桿科技股帳戶），歡迎到 Tab 1 / Tab 3 / Tab 4 體驗紅燈預警！", icon="🚀")
+            st.rerun()
+
+# ----------------------------------------------------------------------
 # 帳戶流動性 6 大核心 KPI 指標列
 # ----------------------------------------------------------------------
 cushion_pct = summary.cushion * 100.0
