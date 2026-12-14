@@ -961,3 +961,93 @@ def test_architectural_guards_dry_run_chat_and_final_execution_gate() -> None:
     ok_second, msg_second, _ = verify_order_before_execution(broker_a, md, dup_order, pending_orders=[])
     assert ok_second is False
     assert "無持股放空攔截" in msg_second
+
+
+# ======================================================================
+# 第三輪 QA 深度回歸測試（11 項：限價不改市價、買單不充持股、券商掛單計入、
+# CSV 幣別／現價保留／Average Cost 警告、無代號反問、未來再賣不誤判、多標的拆分、英文否定）
+# ======================================================================
+def test_round3_math_csv_broker_open_orders_and_chat_guards() -> None:
+    md = MarketDataProvider(data_mode="demo")
+    gate = PreTradeRiskGatekeeper()
+    copilot = LiquidityGuardCopilot(provider="offline")
+
+    # 1. 限價絕不可改寫既有持倉市價：劇本 B 買 10 股 NVDA，限價 160 必須比限價 138.5 更耗流動性（不可反而變安全）
+    broker_b = MockIBAdapter(md, "scenario_b_high_leverage")
+    res_138 = gate.evaluate(broker_b, md, OrderProposal(symbol="NVDA", side=OrderSide.BUY, quantity=10, limit_price=138.5))
+    res_160 = gate.evaluate(broker_b, md, OrderProposal(symbol="NVDA", side=OrderSide.BUY, quantity=10, limit_price=160.0))
+    assert res_160.post_excess_liquidity < res_138.post_excess_liquidity
+
+    # 2. 未成交的買單絕不可當成可賣持股：持有 0 股 TSLA 且待核准有 BUY 50 TSLA，賣出 50 股 TSLA 仍必須紅燈攔截
+    broker_a = MockIBAdapter(md, "scenario_a_balanced")
+    pending_buy_tsla = OrderProposal(symbol="TSLA", side=OrderSide.BUY, quantity=50, limit_price=250.0)
+    res_sell_tsla = gate.evaluate(
+        broker_a,
+        md,
+        OrderProposal(symbol="TSLA", side=OrderSide.SELL, quantity=50),
+        pending_orders=[pending_buy_tsla],
+    )
+    assert res_sell_tsla.verdict == RiskVerdict.REJECT
+    assert res_sell_tsla.submit_allowed is False
+    assert any("無持股放空攔截" in r for r in res_sell_tsla.reasons)
+
+    # 3. 券商端已送出但未成交之主動賣單 (LMT) 必須計入審查，連續賣出 AAPL 100 股應紅燈攔截
+    class BrokerWithWorkingSell(MockIBAdapter):
+        def get_open_orders(self) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "order_id": 7777,
+                    "symbol": "AAPL",
+                    "side": "SELL",
+                    "order_type": "LMT",
+                    "quantity": 100.0,
+                    "price": 230.0,
+                    "status": "Submitted",
+                }
+            ]
+
+    broker_open = BrokerWithWorkingSell(md, "scenario_a_balanced")
+    res_open_dup = gate.evaluate(broker_open, md, OrderProposal(symbol="AAPL", side=OrderSide.SELL, quantity=100))
+    assert res_open_dup.verdict == RiskVerdict.REJECT
+    assert any("累計賣超" in r for r in res_open_dup.reasons)
+
+    # 4 & 5 & 6. CSV 匯入：日股 JPY 折算美元（不被算成 $250,000）、保留 CSV 現價（SPY 595 不變 602）、識別 Average Cost 與缺成本警告
+    csv_jpy_and_spy = (
+        "Symbol,Quantity,Average Cost,Market Price,Currency\n"
+        "SPY,10,585.0,595.0,USD\n"
+        "7203,100,2400.0,2500.0,JPY\n"
+    )
+    broker_csv = MockIBAdapter(md, "scenario_a_balanced")
+    imp = broker_csv.load_csv_portfolio(csv_jpy_and_spy)
+    pos_map = {p.symbol: p for p in broker_csv.get_positions()}
+    assert pos_map["SPY"].market_price == pytest.approx(595.0, abs=0.01)
+    assert pos_map["SPY"].avg_cost == pytest.approx(585.0, abs=0.01)
+    # 100 股 × ¥2,500 × 0.00658 ≈ $1,645 USD（絕非 $250,000）
+    assert pos_map["7203"].market_value_usd < 5_000.0
+    assert any("JPY" in w for w in imp["warnings"])
+
+    csv_no_cost = "symbol,quantity,market_price,currency\nAAPL,10,220.0,USD\n"
+    imp_no_cost = broker_csv.load_csv_portfolio(csv_no_cost)
+    assert any("未讀到成本欄位" in w for w in imp_no_cost["warnings"])
+
+    # 7. 無英文代號（如「買進 20 股微軟」或「買進 10 股」）不得猜成 NVDA，必須反問且不產草稿
+    r_no_sym_1 = copilot.chat("買進 20 股微軟", broker_a, md)
+    assert r_no_sym_1.draft_orders == [] and "英文代號" in r_no_sym_1.reply_markdown
+    r_no_sym_2 = copilot.chat("買進 10 股", broker_a, md)
+    assert r_no_sym_2.draft_orders == [] and "英文代號" in r_no_sym_2.reply_markdown
+
+    # 8. 「想買 20 股 NVDA，之後漲了再賣」必須辨識為 BUY 20 NVDA（不可被「再賣」當成 SELL）
+    r_future_sell = copilot.chat("想買 20 股 NVDA，之後漲了再賣", broker_a, md)
+    assert len(r_future_sell.draft_orders) == 1
+    assert r_future_sell.draft_orders[0].side == OrderSide.BUY
+    assert r_future_sell.draft_orders[0].quantity == 20.0
+
+    # 9. 「賣掉 50 股 NVDA 換成買進 10 股 AAPL」屬多標的混合指令，不可錯配成買 10 股 NVDA
+    r_multi = copilot.chat("賣掉 50 股 NVDA 換成買進 10 股 AAPL", broker_a, md)
+    assert r_multi.draft_orders == []
+    assert "多檔標的" in r_multi.reply_markdown
+
+    # 10. 「don't buy 20 NVDA」英文否定句不可產生買進草稿
+    r_en_neg = copilot.chat("don't buy 20 NVDA", broker_a, md)
+    assert r_en_neg.draft_orders == []
+    assert r_en_neg.staged_orders == []

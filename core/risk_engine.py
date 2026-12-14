@@ -14,6 +14,7 @@ from core.models import (
     CurrencyBalance,
     OrderProposal,
     OrderSide,
+    OrderType,
     Position,
     PreTradeCheckResult,
     Quote,
@@ -234,35 +235,57 @@ class PreTradeRiskGatekeeper:
             liq_grade = "無法評估 (缺成交量或價差)"
 
         # 2. 判斷此委託是否屬於「減倉降險單」、「賣超持股誤轉放空」或「無持股直接放空」
-        #    同時計入其他待核准委託 (pending_orders)，防止重複送出多張賣單累計賣超放空
+        #    保守原則（券商級風控口徑）：
+        #    (a) 同時納入其他待核准委託 (pending_orders) 與券商端已送出尚未成交之主動委託單 (broker.get_open_orders() 中非 STP 停損單)
+        #    (b) 未成交的買單絕不計入「可賣持股」，未成交的賣單絕不計入「可回補空單」，避免先核准賣單誤觸放空
         other_pending = list(pending_orders or [])
-        pending_same_sym_signed_qty = sum(
-            (o.quantity if o.side == OrderSide.BUY else -o.quantity)
-            for o in other_pending
-            if o.symbol.upper() == prof.symbol
+        broker_working_orders: List[OrderProposal] = []
+        raw_open_orders = broker.get_open_orders() if hasattr(broker, "get_open_orders") else []
+        for bo in raw_open_orders or []:
+            bo_type = str(bo.get("order_type") or "").upper()
+            # 保護性停損單 (STP) 屬條件離場保護，不當作主動新掛賣單重複扣減
+            if bo_type == "STP":
+                continue
+            bo_sym = str(bo.get("symbol") or "").upper()
+            bo_side_str = str(bo.get("side") or "").upper()
+            bo_qty = float(bo.get("quantity") or 0.0)
+            bo_px = float(bo.get("price") or 0.0)
+            if bo_sym and bo_side_str in ("BUY", "SELL") and bo_qty > 0:
+                broker_working_orders.append(
+                    OrderProposal(
+                        symbol=bo_sym,
+                        side=OrderSide(bo_side_str),
+                        quantity=bo_qty,
+                        order_type=OrderType.LMT if bo_px > 0 else OrderType.MKT,
+                        limit_price=bo_px if bo_px > 0 else None,
+                    )
+                )
+
+        all_working_orders = other_pending + broker_working_orders
+        working_sell_qty = sum(
+            o.quantity for o in all_working_orders if o.symbol.upper() == prof.symbol and o.side == OrderSide.SELL
         )
+        working_buy_qty = sum(
+            o.quantity for o in all_working_orders if o.symbol.upper() == prof.symbol and o.side == OrderSide.BUY
+        )
+
         existing = next((p for p in positions if p.symbol == prof.symbol), None)
         existing_qty = existing.quantity if existing else 0.0
-        effective_existing_qty = existing_qty + pending_same_sym_signed_qty
+        available_long_to_sell = max(0.0, existing_qty) - working_sell_qty
+        available_short_to_cover = max(0.0, -existing_qty) - working_buy_qty
 
         is_reducing_position = (
-            effective_existing_qty > 0 and signed_qty < 0 and abs(signed_qty) <= effective_existing_qty
+            existing_qty > 0 and signed_qty < 0 and available_long_to_sell > 0 and abs(signed_qty) <= available_long_to_sell
         ) or (
-            effective_existing_qty < 0 and signed_qty > 0 and abs(signed_qty) <= abs(effective_existing_qty)
+            existing_qty < 0 and signed_qty > 0 and available_short_to_cover > 0 and abs(signed_qty) <= available_short_to_cover
         )
-        is_oversell_to_short = (
-            (effective_existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > effective_existing_qty)
-            or (existing_qty > 0 and effective_existing_qty <= 0 and signed_qty < 0)
-        )
-        is_naked_short = (
-            existing_qty == 0 and effective_existing_qty <= 0 and signed_qty < 0 and prof.asset_class == AssetClass.STK
-        )
-        is_overbuy_to_long = (
-            (effective_existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > abs(effective_existing_qty))
-            or (existing_qty < 0 and effective_existing_qty >= 0 and signed_qty > 0)
-        )
+        is_oversell_to_short = existing_qty > 0 and signed_qty < 0 and abs(signed_qty) > max(0.0, available_long_to_sell)
+        is_naked_short = existing_qty <= 0 and signed_qty < 0 and prof.asset_class == AssetClass.STK
+        is_overbuy_to_long = existing_qty < 0 and signed_qty > 0 and abs(signed_qty) > max(0.0, available_short_to_cover)
 
-        # 3. 模擬下單後持倉與保證金（先套用其他待核准委託，再套用本筆委託；優先呼叫真實 IB whatIfOrder API）
+        # 3. 模擬下單後持倉與保證金（先套用其他待核准與券商掛單，再套用本筆委託）
+        #    重要修正：限價 ref_price 只用於計算成交現金流與新開成本，絕不覆寫既有持倉的市價 (mark_price)！
+        mark_price = quote_px if (quote_px is not None and quote_px > 0) else ref_price
         sim_positions: List[Position] = [p.model_copy(deep=True) for p in positions]
         sim_currencies: List[CurrencyBalance] = [c.model_copy(deep=True) for c in currencies]
 
@@ -271,15 +294,16 @@ class PreTradeRiskGatekeeper:
             usd_ccy = CurrencyBalance(currency="USD", cash_balance=0.0, fx_rate_to_usd=1.0, collateral_haircut=0.0, param_source="ibkr")
             sim_currencies.insert(0, usd_ccy)
 
-        for pend in other_pending:
+        for pend in all_working_orders:
             p_sym = pend.symbol.upper()
             p_prof = market_data.get_profile(p_sym)
             p_signed = pend.quantity if pend.side == OrderSide.BUY else -pend.quantity
-            p_px = pend.limit_price if (pend.limit_price and pend.limit_price > 0) else (p_prof.price or 0.0)
-            if p_px <= 0:
+            p_exec_px = pend.limit_price if (pend.limit_price and pend.limit_price > 0) else (p_prof.price or 0.0)
+            p_mark_px = p_prof.price if (p_prof.price is not None and p_prof.price > 0) else p_exec_px
+            if p_exec_px <= 0:
                 continue
             if p_prof.asset_class == AssetClass.STK:
-                usd_ccy.cash_balance -= p_signed * p_px
+                usd_ccy.cash_balance -= p_signed * p_exec_px
             p_exist = next((p for p in sim_positions if p.symbol == p_sym), None)
             if p_exist is None:
                 sim_positions.append(
@@ -288,8 +312,8 @@ class PreTradeRiskGatekeeper:
                         asset_class=p_prof.asset_class,
                         currency="USD",
                         quantity=p_signed,
-                        avg_cost=p_px,
-                        market_price=p_px,
+                        avg_cost=p_exec_px,
+                        market_price=p_mark_px,
                         beta=p_prof.effective_beta_neutral,
                         beta_source=p_prof.beta_source,
                         beta_conservative=p_prof.beta_conservative,
@@ -308,7 +332,6 @@ class PreTradeRiskGatekeeper:
                     sim_positions.remove(p_exist)
                 else:
                     p_exist.quantity = p_new_qty
-                    p_exist.market_price = p_px
 
         if prof.asset_class == AssetClass.STK:
             usd_ccy.cash_balance -= signed_qty * ref_price
@@ -322,7 +345,7 @@ class PreTradeRiskGatekeeper:
                     currency="USD",
                     quantity=signed_qty,
                     avg_cost=ref_price,
-                    market_price=ref_price,
+                    market_price=mark_price,
                     beta=prof.effective_beta_neutral,
                     beta_source=prof.beta_source,
                     beta_conservative=prof.beta_conservative,
@@ -341,7 +364,7 @@ class PreTradeRiskGatekeeper:
                 sim_positions.remove(sim_existing)
             else:
                 sim_existing.quantity = new_qty
-                sim_existing.market_price = ref_price
+                # 保留既有持倉之實際市價（不可拿使用者輸入的限價覆寫整個持倉的市價！）
                 if proposal.stop_loss_price:
                     sim_existing.stop_loss_price = proposal.stop_loss_price
 
@@ -471,15 +494,15 @@ class PreTradeRiskGatekeeper:
                 reasons.append(f"標的盤口流動性偏弱（佔日均量 {adv_participation_pct or 0:.2f}%），市價單易產生較大滑價。")
             title = "綠燈通過（正向釋放保證金與流動性）" if verdict == RiskVerdict.PASS else "黃燈警戒（減倉釋放流動性，但盤口價差偏寬）"
         else:
-            # P0 防呆 A：賣超既有持股（含累計待核准委託）、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
+            # P0 防呆 A：賣超既有持股（含累計待核准與券商掛單）、無持股直接放空（或空單回補超買）-> 強制紅燈攔截
             if is_oversell_to_short:
-                remaining_long = max(0.0, float(effective_existing_qty))
+                remaining_long = max(0.0, float(available_long_to_sell))
                 short_excess = abs(signed_qty) - remaining_long
                 verdict = RiskVerdict.REJECT
                 max_safe_qty = remaining_long
-                if pending_same_sym_signed_qty != 0:
+                if working_sell_qty > 0:
                     reasons.append(
-                        f"【累計賣超・誤轉放空攔截】目前持有 {existing_qty:g} 股 {prof.symbol}，計入其他待核准委託 ({pending_same_sym_signed_qty:+g} 股) 後"
+                        f"【累計賣超・誤轉放空攔截】目前持有 {existing_qty:g} 股 {prof.symbol}，扣除其他待核准／券商未成交賣單 ({working_sell_qty:g} 股) 後"
                         f"剩餘可平倉部位僅 {remaining_long:g} 股；再賣出 {proposal.quantity:g} 股將累計超賣並反手放空 {short_excess:g} 股，已攔截送單。"
                     )
                 else:
@@ -490,12 +513,15 @@ class PreTradeRiskGatekeeper:
             elif is_naked_short:
                 verdict = RiskVerdict.REJECT
                 max_safe_qty = 0.0
+                pending_buy_note = (
+                    f"（尚未成交的待核准買單 {working_buy_qty:g} 股不計入可賣持股）" if working_buy_qty > 0 else ""
+                )
                 reasons.append(
-                    f"【無持股放空攔截】目前帳戶未持有 {prof.symbol}（0 股），直接賣出 {proposal.quantity:g} 股將構成新開空單（放空虧損理論無上限）；"
+                    f"【無持股放空攔截】目前帳戶實際持有 {prof.symbol} 為 {existing_qty:g} 股{pending_buy_note}，直接賣出 {proposal.quantity:g} 股將構成新開空單（放空虧損理論無上限）；"
                     f"為避免誤開無保護空倉已攔截送單。"
                 )
             elif is_overbuy_to_long:
-                remaining_short = max(0.0, float(abs(effective_existing_qty))) if effective_existing_qty < 0 else 0.0
+                remaining_short = max(0.0, float(available_short_to_cover))
                 long_excess = abs(signed_qty) - remaining_short
                 verdict = RiskVerdict.REJECT
                 max_safe_qty = remaining_short

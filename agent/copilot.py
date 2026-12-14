@@ -311,15 +311,30 @@ class LiquidityGuardCopilot:
             r"(?:打算|計劃|計畫|準備|想要|想|要|會|去|考慮)?"
             r"\s*(?:買進|買入|買|賣出|賣掉|賣|加碼|下單|開倉|做多|做空|進場|追價)"
         )
-        return bool(re.search(neg_pattern, cleaned))
+        if re.search(neg_pattern, cleaned):
+            return True
+        en_neg_pattern = (
+            r"\b(?:don['’]?t|do\s+not|never|not|avoid|stop|skip|no)\s+"
+            r"(?:want\s+to\s+|plan\s+to\s+|going\s+to\s+)?"
+            r"(?:buy|buying|sell|selling|short|shorting|long|order|trade)\b"
+        )
+        return bool(re.search(en_neg_pattern, cleaned, re.IGNORECASE))
 
     @staticmethod
     def _detect_trade_side(user_message: str) -> Tuple[bool, str]:
-        """偵測是否含交易動作與方向 (BUY/SELL)，先排除「賣壓／賣盤／買盤」等市場名詞，多動詞並存時取最後動作。"""
+        """偵測是否含交易動作與方向 (BUY/SELL)：
+        先排除「賣壓／賣盤／買盤」等市場名詞與「之後漲了再賣」等未來條件從句，避免方向顛倒。
+        """
         cleaned = re.sub(
             r"(?:賣壓|賣盤|賣方|賣家|賣氣|賣訊|買壓|買盤|買方|買家|買氣|買訊|超賣|超買)",
             "",
             user_message,
+        )
+        # 移除未來條件性的出場描述（例如「之後漲了再賣」「以後再賣」「等漲到再平倉」）
+        cleaned = re.sub(
+            r"(?:之後|以後|未來|到時候|等|漲了|跌了|獲利後|停損時)[^，。！？,\n]*?(?:再賣|賣出|賣掉|賣|平倉|減倉|買回|再買|買)",
+            "",
+            cleaned,
         )
         buy_pat = r"(?:買進|買入|加碼|做多|開倉|買|BUY)"
         sell_pat = r"(?:賣出|賣掉|減倉|做空|平倉|賣|SELL)"
@@ -370,24 +385,27 @@ class LiquidityGuardCopilot:
         snap = json.loads(executor.execute("get_ibkr_account_snapshot", {}))
         acct = snap["account_summary"]
 
-        detected_symbol: Optional[str] = None
+        detected_symbols: List[str] = []
         for known_sym in DEFAULT_ASSET_CATALOG.keys():
-            if known_sym in msg_upper or known_sym.replace(".", "/") in msg_upper:
-                detected_symbol = known_sym
-                break
-        if detected_symbol is None:
+            if re.search(rf"(?<![A-Z0-9]){re.escape(known_sym)}(?![A-Z0-9])", msg_upper) or (
+                "." in known_sym and known_sym.replace(".", "/") in msg_upper
+            ):
+                if known_sym not in detected_symbols:
+                    detected_symbols.append(known_sym)
+        if not detected_symbols:
             _non_ticker_tokens = {
                 "IB", "IBKR", "USD", "TWD", "JPY", "EUR", "ATR", "SPY", "NLV", "SMA",
                 "BUY", "SELL", "CPI", "FOMC", "PCE", "GDP", "NFP", "VIX", "DXY", "FED",
-                "QT", "QE", "HY", "ETF", "FX", "TWS", "STP", "LMT", "MKT",
+                "QT", "QE", "HY", "ETF", "FX", "TWS", "STP", "LMT", "MKT", "DON", "NOT",
+                "DONT", "NEVER", "AVOID", "STOP", "SKIP", "NO", "DO", "TO", "WANT", "PLAN",
             }
             for m_sym in re.finditer(r"\b([A-Z]{2,5}(?:\.[A-Z]{3})?)\b", msg_upper):
                 tok = m_sym.group(1)
-                if tok not in _non_ticker_tokens:
-                    detected_symbol = tok
-                    break
-            if detected_symbol is None and "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
-                detected_symbol = "SPY"
+                if tok not in _non_ticker_tokens and tok not in detected_symbols:
+                    detected_symbols.append(tok)
+            if not detected_symbols and "SPY" in msg_upper and any(k in user_message for k in ["買", "賣", "網格", "股"]):
+                detected_symbols.append("SPY")
+        detected_symbol: Optional[str] = detected_symbols[0] if len(detected_symbols) == 1 else (detected_symbols[0] if detected_symbols else None)
 
         verdict_badges = {
             "PASS": "🟢 綠燈放行",
@@ -548,7 +566,36 @@ class LiquidityGuardCopilot:
 
         # 情境 C：買進 / 賣出 / 加碼 -> 下單前風控守門員（架構級防呆：對話僅做試算與草稿，絕不自動送入待核准佇列！）
         if (not is_negated_or_info_only) and has_trade_verb:
-            sym = detected_symbol or "NVDA"
+            # 1. 多標的混合指令（如「賣掉 50 股 NVDA 換成買進 10 股 AAPL」）不猜配對，請使用者拆開試算
+            if len(detected_symbols) >= 2:
+                syms_txt = "、".join(detected_symbols)
+                return CopilotTurnResponse(
+                    reply_markdown=(
+                        f"### ℹ️ 偵測到多檔標的（`{syms_txt}`），請分開輸入單一標的試算\n\n"
+                        f"為避免買賣方向、股數與標的不小心錯配（例如把第一檔的標的配到第二檔的動作），系統不對單句多筆換倉指令自動拆單。\n\n"
+                        f"- 請分兩次輸入，例如先輸入：`賣出 50 股 {detected_symbols[0]}`，再輸入：`買進 10 股 {detected_symbols[1]}`。"
+                    ),
+                    provider_used="規則引擎（非 AI）",
+                    is_rule_engine=True,
+                    tool_calls_made=executor.audit_logs,
+                    staged_orders=[],
+                    draft_orders=[],
+                )
+            # 2. 未提供英文標的代號（如「買進 20 股微軟」或「買進 10 股」）絕不預設猜成 NVDA，直接反問確認
+            if not detected_symbol:
+                return CopilotTurnResponse(
+                    reply_markdown=(
+                        "### ℹ️ 請提供明確的美股英文代號（Ticker）以進行風控試算\n\n"
+                        "訊息中未偵測到明確的英文標的代號（系統不會自行猜測或預設成 NVDA）。\n\n"
+                        "- 請附上代號重試，例如：`買進 20 股 MSFT`、`買進 10 股 NVDA` 或 `賣出 50 股 AAPL`。"
+                    ),
+                    provider_used="規則引擎（非 AI）",
+                    is_rule_engine=True,
+                    tool_calls_made=executor.audit_logs,
+                    staged_orders=[],
+                    draft_orders=[],
+                )
+            sym = detected_symbol
             side = detected_side
             side_zh = "買進" if side == "BUY" else "賣出"
             if detected_qty is None or detected_qty <= 0:

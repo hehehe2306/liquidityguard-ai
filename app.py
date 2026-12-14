@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.14.v13"
+APP_SCHEMA_VERSION = "2026.12.14.v14"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -384,10 +384,15 @@ with st.sidebar:
                     )
                     st.session_state.pending_orders = []
                     st.session_state.gemini_prev_id = None
+                    imp_warnings = imp_info.get("warnings") or []
+                    warn_md = ""
+                    if imp_warnings:
+                        warn_md = "\n\n⚠️ **匯入提醒**：\n" + "\n".join(f"- {w}" for w in imp_warnings)
+                    st.session_state.csv_import_warnings = imp_warnings
                     st.session_state.chat_messages = [
                         {
                             "role": "assistant",
-                            "content": f"已匯入 **{imp_info['format']}**（{imp_info['positions_count']} 檔持倉），舊帳戶對話已清空。請輸入風控問題或點選上方快捷測試。",
+                            "content": f"已匯入 **{imp_info['format']}**（{imp_info['positions_count']} 檔持倉），舊帳戶對話已清空。請輸入風控問題或點選上方快捷測試。{warn_md}",
                             "provider": "系統提示",
                             "tools": [],
                         }
@@ -1184,26 +1189,41 @@ with tab_ai:
             st.markdown(msg["content"])
             drafts = msg.get("draft_orders") or []
             if drafts:
+                now_draft = datetime.now(timezone.utc)
                 for d_idx, d_ord in enumerate(drafts):
                     d_side_zh = "買進" if d_ord.side == OrderSide.BUY else "賣出"
                     d_stop_str = f"停損 ${d_ord.stop_loss_price:,.2f}" if d_ord.stop_loss_price else "無附帶停損"
+                    d_age = (
+                        max(0.0, (now_draft - (d_ord.quote_received_at if d_ord.quote_received_at.tzinfo else d_ord.quote_received_at.replace(tzinfo=timezone.utc))).total_seconds())
+                        if d_ord.quote_received_at
+                        else 999.0
+                    )
+                    d_expired = d_age > 60.0
+                    d_age_lbl = f"⚠️ 已逾時 ({d_age:.0f}s)" if d_expired else f"🟢 時效內 ({d_age:.0f}s)"
                     with st.container(border=True):
-                        dc1, dc2 = st.columns([3.0, 1.5])
+                        dc1, dc2 = st.columns([3.0, 1.6])
                         dc1.markdown(
-                            f"📋 **確認試算意圖**：`{d_side_zh} ({d_ord.side.value})` ｜ **`{d_ord.symbol}`** ｜ **`{d_ord.quantity:g} 股`** ＠ `${d_ord.limit_price or 0:,.2f}`（{d_stop_str}）"
+                            f"📋 **確認試算意圖**：`{d_side_zh} ({d_ord.side.value})` ｜ **`{d_ord.symbol}`** ｜ **`{d_ord.quantity:g} 股`** ＠ `${d_ord.limit_price or 0:,.2f}`（{d_stop_str} · {d_age_lbl}）"
                         )
+                        btn_lbl = "🔄 重新抓價並加入待核准" if d_expired else "➕ 確認無誤，加入待核准"
                         if dc2.button(
-                            "➕ 確認無誤，加入待核准",
+                            btn_lbl,
                             key=f"stage_draft_{msg_idx}_{d_idx}",
                             type="secondary",
                             width="stretch",
                         ):
+                            now_btn = datetime.now(timezone.utc)
+                            if d_expired:
+                                fresh_q = broker.get_quote(d_ord.symbol)
+                                if fresh_q is not None and fresh_q.reference_price and fresh_q.reference_price > 0:
+                                    d_ord.limit_price = fresh_q.reference_price
+                                    d_ord.quote_received_at = fresh_q.received_at if fresh_q.received_at else now_btn
                             ok_stage, stage_blk, _chk = verify_order_before_execution(
                                 broker=broker,
                                 market_data=market_data,
                                 proposal=d_ord,
                                 pending_orders=st.session_state.pending_orders,
-                                now=datetime.now(timezone.utc),
+                                now=now_btn,
                             )
                             if not ok_stage:
                                 st.error(stage_blk)

@@ -134,9 +134,38 @@ def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
         if sym in ("CASH", "現金"):
             cash_out.append({"currency": ccy, "cash_balance": qty})
             continue
-        avg_cost = _to_float_opt(norm.get("avg_cost") or norm.get("cost") or norm.get("cost_price") or norm.get("均價") or norm.get("成本"))
-        mkt_px = _to_float_opt(norm.get("market_price") or norm.get("price") or norm.get("close_price") or norm.get("現價"))
-        sl_px = _to_float_opt(norm.get("stop_loss_price") or norm.get("stop_loss") or norm.get("停損價"))
+        avg_cost = _to_float_opt(
+            norm.get("avg_cost")
+            or norm.get("average cost")
+            or norm.get("average_cost")
+            or norm.get("avg cost")
+            or norm.get("cost")
+            or norm.get("cost_price")
+            or norm.get("cost price")
+            or norm.get("均價")
+            or norm.get("平均成本")
+            or norm.get("成本")
+        )
+        mkt_px = _to_float_opt(
+            norm.get("market_price")
+            or norm.get("market price")
+            or norm.get("price")
+            or norm.get("close_price")
+            or norm.get("close price")
+            or norm.get("last price")
+            or norm.get("mark price")
+            or norm.get("現價")
+            or norm.get("市價")
+        )
+        sl_px = _to_float_opt(
+            norm.get("stop_loss_price")
+            or norm.get("stop loss price")
+            or norm.get("stop_loss")
+            or norm.get("stop loss")
+            or norm.get("停損價")
+        )
+        cost_missing = avg_cost is None
+        price_provided = mkt_px is not None and mkt_px > 0
         if avg_cost is None and mkt_px is not None:
             avg_cost = mkt_px
         if mkt_px is None and avg_cost is not None:
@@ -149,6 +178,8 @@ def parse_portfolio_csv(csv_text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
                 "market_price": float(mkt_px or avg_cost or 0.0),
                 "stop_loss_price": sl_px if (sl_px is not None and sl_px > 0) else None,
                 "currency": ccy,
+                "cost_missing": cost_missing,
+                "price_provided": price_provided,
             }
         )
     if not positions_out and not cash_out:
@@ -264,22 +295,49 @@ class MockIBAdapter(BrokerAdapter):
                     cash_balance=float(default_usd_cash),
                     fx_rate_to_usd=1.0,
                     collateral_haircut=0.0,
-                    borrow_apr=0.063,
-                    credit_apr=0.043,
+                    borrow_apr=0.0539,
+                    credit_apr=0.0389,
                     param_source="custom",
                 )
             ]
 
+        warnings: List[str] = []
         for item in parsed_pos:
             sym = str(item["symbol"]).upper()
             qty = float(item["quantity"])
-            avg_cost = float(item["avg_cost"])
-            mkt_px = float(item["market_price"]) if item.get("market_price") else avg_cost
-            sl = item.get("stop_loss_price")
-            pos = self._make_pos(sym, qty, avg_cost, stop_loss=sl, fallback_price=mkt_px if mkt_px > 0 else avg_cost)
-            # 若表外標的尚無報價，保留 CSV 提供之現價
-            if mkt_px > 0 and pos.market_price <= 0:
-                pos.market_price = mkt_px
+            ccy = str(item.get("currency") or "USD").upper()
+            raw_avg_cost = float(item["avg_cost"])
+            raw_mkt_px = float(item["market_price"]) if item.get("market_price") else raw_avg_cost
+            raw_sl = item.get("stop_loss_price")
+
+            if item.get("cost_missing"):
+                warnings.append(
+                    f"標的 {sym} 未讀到成本欄位（支援 avg_cost / Average Cost / 成本），已暫以現價替代計算以免未實現損益虛增，請確認 CSV 欄位名稱。"
+                )
+
+            fx_rate = 1.0
+            if ccy != "USD":
+                if ccy in _fx_ref:
+                    fx_rate = _fx_ref[ccy][0]
+                    warnings.append(
+                        f"標的 {sym} 計價幣別為 {ccy}，已依參考匯率 (1 {ccy} = ${fx_rate:.5f} USD) 折算為美元市值，避免原幣價格被誤當美元計算。"
+                    )
+                else:
+                    warnings.append(
+                        f"標的 {sym} 計價幣別 {ccy} 缺少對美元匯率，為避免將原幣價格誤算為美元，已跳過匯入該筆持倉。"
+                    )
+                    continue
+
+            avg_cost_usd = round(raw_avg_cost * fx_rate, 4)
+            mkt_px_usd = round(raw_mkt_px * fx_rate, 4)
+            sl_usd = round(float(raw_sl) * fx_rate, 4) if (raw_sl is not None and float(raw_sl) > 0) else None
+
+            pos = self._make_pos(sym, qty, avg_cost_usd, stop_loss=sl_usd, fallback_price=mkt_px_usd if mkt_px_usd > 0 else avg_cost_usd)
+            pos.currency = ccy
+            # 若 CSV 明確提供現價（或非美元標的經匯率折算），保留 CSV 現價而不被示範清單價格覆寫
+            if mkt_px_usd > 0 and (item.get("price_provided", True) or ccy != "USD"):
+                pos.market_price = mkt_px_usd
+                pos.data_sources["price"] = "csv"
             self.positions.append(pos)
 
         return {
@@ -287,6 +345,7 @@ class MockIBAdapter(BrokerAdapter):
             "positions_count": len(self.positions),
             "currencies_count": len(self.currencies),
             "symbols": [p.symbol for p in self.positions],
+            "warnings": warnings,
         }
 
     def _make_pos(self, symbol: str, qty: float, avg_cost: float, stop_loss: Optional[float], fallback_price: Optional[float] = None) -> Position:
@@ -318,7 +377,9 @@ class MockIBAdapter(BrokerAdapter):
     def _refresh_prices(self) -> None:
         for p in self.positions:
             prof = self.market_data.get_profile(p.symbol)
-            if prof.price is not None:
+            # 若為 CSV 匯入持倉且處於示範模式，保留使用者 CSV 提供之現價，不被示範價覆蓋
+            is_csv_px = p.data_sources.get("price") == "csv"
+            if prof.price is not None and not (is_csv_px and self.market_data.data_mode == "demo"):
                 p.market_price = prof.price
             p.atr_14 = prof.atr_14
             p.beta = prof.effective_beta_neutral
