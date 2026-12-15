@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 import plotly.graph_objects as go
 import streamlit as st
 
-APP_SCHEMA_VERSION = "2026.12.14.v15"
+APP_SCHEMA_VERSION = "2026.12.15.v17"
 _SUBMODULES_IN_ORDER = (
     "core.models",
     "core.broker_base",
@@ -58,7 +58,7 @@ from core.fx_manager import FxLiquidityManager
 from core.grid_simulator import GridMarginSimulator
 from core.ib_live_adapter import LiveIBAdapter
 from core.ib_mock_adapter import MockIBAdapter, SAMPLE_PORTFOLIO_CSV, SCENARIO_DESCRIPTIONS
-from core.macro_context import HISTORICAL_MACRO_EVENTS, MacroContextProvider
+from core.macro_context import HISTORICAL_MACRO_EVENTS, MAJOR_AI_EARNINGS_SYMBOLS, MacroContextProvider
 from core.market_data import DEFAULT_ASSET_CATALOG, MarketDataProvider
 from core.models import OrderProposal, OrderSide, OrderType, RiskVerdict, source_label
 from core.risk_engine import (
@@ -1792,16 +1792,19 @@ with tab_stress:
     # ------------------------------------------------------------------
     st.markdown("#### 📅 未來公司財報與總經重大會議日曆（事件跳空風險預警）")
     held_syms_list = [p.symbol for p in positions if p.asset_class.value == "STK"]
-    cal_c1, cal_c2 = st.columns([1.2, 2.8])
+    major_ai_set = set(MAJOR_AI_EARNINGS_SYMBOLS)
+    cal_c1, cal_c2 = st.columns([1.1, 2.9])
     cal_days = cal_c1.slider("檢視未來天數", min_value=14, max_value=120, value=90, step=7, key="cal_days_slider")
     cal_filter = cal_c2.radio(
         "篩選事件類型",
-        options=["all", "macro", "earnings", "held"],
+        options=["all", "macro", "summit", "earnings", "ai", "held"],
         horizontal=True,
         format_func=lambda x: {
             "all": "全部事件",
             "macro": "🏛️ 僅看總經會議／數據",
+            "summit": "🌐 僅看高峰會／川習會",
             "earnings": "📊 僅看公司財報",
+            "ai": "🤖 僅看大型 AI 公司財報",
             "held": "⭐ 僅看目前持倉財報",
         }[x],
     )
@@ -1811,9 +1814,16 @@ with tab_stress:
         data_mode=market_data.data_mode,
     )
     if cal_filter == "macro":
-        filtered_evs = [e for e in upcoming_evs if e.category != "公司財報"]
+        filtered_evs = [e for e in upcoming_evs if e.category not in ("公司財報", "國際高峰會")]
+    elif cal_filter == "summit":
+        filtered_evs = [e for e in upcoming_evs if e.category == "國際高峰會"]
     elif cal_filter == "earnings":
         filtered_evs = [e for e in upcoming_evs if e.category == "公司財報"]
+    elif cal_filter == "ai":
+        filtered_evs = [
+            e for e in upcoming_evs
+            if e.category == "公司財報" and e.symbol and e.symbol.upper() in major_ai_set
+        ]
     elif cal_filter == "held":
         filtered_evs = [e for e in upcoming_evs if e.is_held_position]
     else:
@@ -1823,12 +1833,42 @@ with tab_stress:
     if imminent_evs:
         imm_txt = " ｜ ".join(
             f"**D-{e.days_until} ({e.event_date}{(' ' + getattr(e, 'weekday_zh', '')) if getattr(e, 'weekday_zh', '') else ''} · 台北 {getattr(e, 'taipei_time_label', '')})** {e.title}"
-            + (" ⭐持倉" if e.is_held_position else "")
+            + (
+                " ⭐持倉"
+                if e.is_held_position
+                else (
+                    " 🌐高峰會"
+                    if e.category == "國際高峰會"
+                    else (" 🤖大型AI" if e.symbol and e.symbol.upper() in major_ai_set else "")
+                )
+            )
             for e in imminent_evs[:4]
         )
         st.warning(f"⏰ **未來 14 天內高波動事件預警**：{imm_txt}")
 
     if filtered_evs:
+        def _fmt_cal_symbol(ev: Any) -> str:
+            if ev.category == "國際高峰會" and not ev.symbol:
+                return "地緣政治／全球股匯"
+            sym = (ev.symbol or "").upper()
+            is_ai = sym in major_ai_set
+            if ev.is_held_position and is_ai:
+                return f"{ev.symbol} (目前持倉・大型 AI)"
+            if ev.is_held_position:
+                return f"{ev.symbol} (目前持倉)"
+            if is_ai:
+                return f"{ev.symbol} (大型 AI 指標)"
+            return ev.symbol or "總經全市場"
+
+        def _fmt_cal_title(ev: Any) -> str:
+            if ev.is_held_position:
+                return f"⭐ {ev.title}"
+            if ev.category == "國際高峰會":
+                return f"🌐 {ev.title}"
+            if ev.symbol and ev.symbol.upper() in major_ai_set:
+                return f"🤖 {ev.title}"
+            return ev.title
+
         render_fin_table(
             [
                 {
@@ -1836,8 +1876,8 @@ with tab_stress:
                     "日期（美東／當地）": f"{e.event_date} ({getattr(e, 'weekday_zh', '')})" if getattr(e, "weekday_zh", "") else e.event_date,
                     "公布時間（台北 UTC+8）": getattr(e, "taipei_time_label", "") or "-",
                     "類型": e.category,
-                    "事件名稱": f"⭐ {e.title}" if e.is_held_position else e.title,
-                    "關聯標的": f"{e.symbol} (目前持倉)" if e.is_held_position else (e.symbol or "總經全市場"),
+                    "事件名稱": _fmt_cal_title(e),
+                    "關聯標的": _fmt_cal_symbol(e),
                     "預期跳空": f"{e.expected_gap_atr_mult:.1f}x ATR",
                     "對帳戶與價格之風險傳導": e.impact_note,
                     "來源": source_label(e.source),
@@ -1848,6 +1888,7 @@ with tab_stress:
     else:
         st.info("所選範圍內無符合條件之即將發生事件。")
 
+    ai_syms_str = " / ".join(MAJOR_AI_EARNINGS_SYMBOLS)
     if market_data.data_mode == "live":
         found_earn_syms = {
             e.symbol.upper()
@@ -1857,26 +1898,26 @@ with tab_stress:
         unannounced_syms = [s for s in held_syms_list if s.upper() not in found_earn_syms]
         if unannounced_syms:
             st.caption(
-                f"📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
-                f"個股財報優先查詢 Nasdaq 公開日曆，未正式公告之個股自動依前季實際財報日 +91 天推算並標註「非官方」。"
-                f"無季報（如 ETF）或查詢無資料者：`{', '.join(unannounced_syms)}`。"
+                f"📡 **聯網即時財報日曆**：總經會議與國際高峰會（含川習會、WEF 達沃斯、MSC、G7／G20）依據官方公開排程；"
+                f"個股財報自動追蹤**目前持倉**與**大型 AI 指標股（{ai_syms_str}）**，優先查詢 Nasdaq 公開日曆，未正式公告者依前季實際財報日 +91 天推算並標註「非官方」。"
+                f"無季報（如 ETF）或查詢無資料之持倉：`{', '.join(unannounced_syms)}`。"
             )
         else:
             st.caption(
-                "📡 **聯網即時財報日曆**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
-                "個股財報已即時查詢 Nasdaq 公開日曆（未正式公告者自動依前季實際財報日推算並標註「非官方」）。"
+                f"📡 **聯網即時財報日曆**：總經會議與國際高峰會（含川習會、WEF 達沃斯、MSC、G7／G20）依據官方公開排程；"
+                f"已自動追蹤**目前持倉**與**大型 AI 指標股（{ai_syms_str}）**之 Nasdaq 公開日曆（未正式公告者依前季實際財報日推算並標註「非官方」）。"
             )
     else:
         st.caption(
-            "📘 **資料來源說明**：總經會議日期依據官方排程（Fed / BLS / BEA / BOJ）；"
-            "示範模式之個股財報為「往年慣例預估・示範」，切換至「本機聯網計算」將自動查詢持倉之 Nasdaq 即時財報日曆。"
+            f"📘 **資料來源說明**：總經會議與國際高峰會（含川習會、WEF 達沃斯、MSC、G7／G20）依據官方公開排程；"
+            f"示範模式已內建**大型 AI 指標股（{ai_syms_str}）**與示範持倉之「往年慣例預估・示範」財報，切換至「本機聯網計算」將自動查詢 Nasdaq 即時財報日曆。"
         )
 
-    with st.expander("➕ 新增自訂公司財報或總經會議日期", expanded=False):
+    with st.expander("➕ 新增自訂公司財報、國際高峰會或總經會議日期", expanded=False):
         ae1, ae2, ae3, ae4 = st.columns([1.2, 1.8, 1.0, 1.0])
         new_ev_date = ae1.date_input("事件日期", value=datetime.now(timezone.utc).date(), key="new_ev_date")
         new_ev_title = ae2.text_input("事件名稱", value="MSFT 季度財報公布（盤後）", key="new_ev_title")
-        new_ev_cat = ae3.selectbox("分類", options=["公司財報", "FOMC 利率決議", "CPI 通膨數據", "非農就業 NFP", "央行會議", "自訂事件"], key="new_ev_cat")
+        new_ev_cat = ae3.selectbox("分類", options=["公司財報", "國際高峰會", "FOMC 利率決議", "CPI 通膨數據", "非農就業 NFP", "央行會議", "自訂事件"], key="new_ev_cat")
         new_ev_sym = ae4.text_input("標的代號（選填）", value="MSFT", key="new_ev_sym")
         ae5, ae6, ae7 = st.columns([1.2, 0.9, 2.5])
         time_slot_options = {

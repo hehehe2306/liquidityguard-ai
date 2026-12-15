@@ -1179,3 +1179,39 @@ def test_round4_conservative_pending_sells_tws_csv_and_chat_regressions() -> Non
     r_brkb = copilot.chat("買進 10 股 BRK.B", broker_a, md)
     assert "`BRK.B`" in r_brkb.reply_markdown
     assert len(r_brkb.draft_orders) == 1 and r_brkb.draft_orders[0].symbol == "BRK.B"
+
+
+def test_major_ai_earnings_in_calendar() -> None:
+    """大型 AI 公司財報（NVDA/MSFT/GOOGL/META/AMZN/AMD/TSM/AVGO）無論是否持倉，皆應顯示於日曆（示範與聯網模式）。"""
+    from datetime import date as _d
+    from core.macro_context import MAJOR_AI_EARNINGS_SYMBOLS, MacroContextProvider
+
+    mp = MacroContextProvider()
+    # 1. 示範模式：即使完全未持有這些 AI 股，90 天內日曆仍涵蓋全部 8 檔大型 AI 指標股
+    evs_demo = mp.get_upcoming_events(held_symbols=["AAPL"], days_ahead=90, today=_d(2026, 12, 15), data_mode="demo")
+    demo_syms = {e.symbol for e in evs_demo if e.category == "公司財報"}
+    for sym in MAJOR_AI_EARNINGS_SYMBOLS:
+        assert sym in demo_syms, f"示範日曆缺少大型 AI 指標股 {sym}"
+    # 非持倉 AI 股不可誤標為持倉
+    msft_demo = next(e for e in evs_demo if e.symbol == "MSFT")
+    assert not msft_demo.is_held_position
+
+    # 2. 聯網模式：即使只持有 AAPL，亦會透過快取/Nasdaq 納入大型 AI 指標股（不混入 demo）
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for sym in MAJOR_AI_EARNINGS_SYMBOLS:
+        mp._earnings_cache[sym] = (today_utc, None)  # 先預設無資料避免對外打網
+    mp._earnings_cache["MSFT"] = (today_utc, "2027-01-27")
+    mp._earnings_cache["NVDA"] = (today_utc, "2027-02-24", "estimated_cycle", "2026-11-25")  # type: ignore[assignment]
+    mp._earnings_cache["AAPL"] = (today_utc, "2027-01-29")
+    evs_live = mp.get_upcoming_events(held_symbols=["AAPL"], days_ahead=90, today=_d(2026, 12, 15), data_mode="live")
+    assert all(e.source != "demo" for e in evs_live)
+    assert any(e.symbol == "MSFT" and e.source == "nasdaq" and not e.is_held_position for e in evs_live)
+    assert any(e.symbol == "NVDA" and e.source == "estimated_cycle" and not e.is_held_position for e in evs_live)
+    assert any(e.symbol == "AAPL" and e.is_held_position for e in evs_live)
+
+    # 3. 國際高峰會與川習會（示範與聯網皆應呈現）
+    for ev_list in (evs_demo, evs_live):
+        summits = [e for e in ev_list if e.category == "國際高峰會"]
+        assert any("川習會" in e.title and e.event_date == "2026-12-15" for e in summits)
+        assert any("達沃斯" in e.title and e.event_date == "2027-01-18" for e in summits)
+        assert any("慕尼黑安全會議" in e.title and e.event_date == "2027-02-12" for e in summits)

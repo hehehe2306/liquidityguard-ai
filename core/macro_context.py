@@ -372,8 +372,128 @@ DEFAULT_MACRO_CALENDAR: List[CalendarEvent] = [
     ),
 ]
 
+# 重大國際高峰會與美中雙邊會晤（依據 G20 / WEF / MSC / G7 公開主辦日程）
+DEFAULT_SUMMIT_CALENDAR: List[CalendarEvent] = [
+    CalendarEvent(
+        event_date="2026-12-15",
+        title="美中「川習會」雙邊會晤（G20 邁阿密場邊工作晚宴）",
+        category="國際高峰會",
+        expected_gap_atr_mult=4.0,
+        impact_note="川普與習近平於美國邁阿密 G20 場邊會晤，聚焦美中關稅休戰延期（2027/01/10 到期）、稀土供應鏈與 AI 半導體出口管制，消息面易引發費半、中概股與美元匯率急遽跳空。",
+        source="schedule_ref",
+        local_time="美東晚間（台北 12/16 清晨）",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-01-10",
+        title="美中關稅休戰協議到期節點（川習會後續追蹤）",
+        category="國際高峰會",
+        expected_gap_atr_mult=3.5,
+        impact_note="美中貿易關稅休戰協議原定到期日，若展延生變或加徵關稅，易對科技硬體供應鏈、大型 AI 股與離岸人民幣／美元匯率造成隔夜跳空。",
+        source="schedule_ref",
+        local_time="全天關注（協議到期日）",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-01-18",
+        title="世界經濟論壇達沃斯年會（WEF Davos 2027，01/18–01/22）",
+        category="國際高峰會",
+        expected_gap_atr_mult=2.5,
+        impact_note="瑞士達沃斯年會匯聚各國領袖、央行總裁與 AI 科技巨頭，場邊談話常牽動關稅政策、AI 監管與全球風險偏好。",
+        source="schedule_ref",
+        local_time="全天議程（瑞士 5 日年會）",
+        local_tz="Europe/Zurich",
+    ),
+    CalendarEvent(
+        event_date="2027-02-12",
+        title="第 63 屆慕尼黑安全會議（MSC 2027，02/12–02/14）",
+        category="國際高峰會",
+        expected_gap_atr_mult=2.5,
+        impact_note="全球重要地緣政治與安全高峰會，美歐中外交動向可能影響能源、軍工與避險資產（美債／黃金／美元）波動。",
+        source="schedule_ref",
+        local_time="全天議程（德國 3 日會議）",
+        local_tz="Europe/Berlin",
+    ),
+    CalendarEvent(
+        event_date="2027-06-12",
+        title="G7 七大工業國領袖高峰會（2027 美國主辦，06/12–06/14）",
+        category="國際高峰會",
+        expected_gap_atr_mult=3.0,
+        impact_note="美國主辦 G7 領袖高峰會，聚焦貿易關稅、能源安全、半導體供應鏈與外匯協調。",
+        source="schedule_ref",
+        local_time="全天議程（美國 3 日高峰會）",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-11-27",
+        title="G20 二十國集團領袖高峰會（2027 英國曼徹斯特，11/27–11/28）",
+        category="國際高峰會",
+        expected_gap_atr_mult=3.0,
+        impact_note="全球主要經濟體領袖高峰會，場邊雙邊會晤（含美中互動）與貿易公報牽動跨國股匯與大宗商品波動。",
+        source="schedule_ref",
+        local_time="全天議程（英國 2 日高峰會）",
+        local_tz="Europe/London",
+    ),
+]
+
+# 大型 AI 龍頭公司（即使未持有，其財報資本支出與指引亦牽動美股科技板塊與 SPY 波動，日曆預設追蹤）
+MAJOR_AI_EARNINGS_SYMBOLS: List[str] = [
+    "NVDA",
+    "MSFT",
+    "GOOGL",
+    "META",
+    "AMZN",
+    "AMD",
+    "TSM",
+    "AVGO",
+]
+
+MAJOR_AI_IMPACT_NOTES: Dict[str, str] = {
+    "NVDA": "AI 算力晶片與半導體景氣核心風向球，財報常連動科技權值股、TQQQ 與大盤大幅跳空。",
+    "MSFT": "Azure AI 雲端營收與資本支出風向球，指引變動直接影響 AI 軟體與雲端基礎設施評價。",
+    "GOOGL": "Google Cloud 與 Gemini AI 資本支出指標，牽動大型科技權值股與那斯達克波動。",
+    "META": "AI 資料中心資本支出與廣告變現指標，資本支出上修或下修常連動 AI 硬體供應鏈跳空。",
+    "AMZN": "AWS AI 算力需求與雲端毛利風向球，兼具大型科技權值與消費景氣雙重影響。",
+    "AMD": "資料中心 AI GPU 成長指標，財報常與 NVDA 及費半成分股產生強烈同向波動。",
+    "TSM": "全球 AI 晶片先進製程與 CoWoS 產能風向球，法說展望直接牽動整個美股半導體族群。",
+    "AVGO": "客製化 AI ASIC 與資料中心網通晶片龍頭，指引牽動 AI 基礎設施供應鏈風險偏好。",
+}
+
 # 示範／離線模式專用之個股財報預估排程（明確標示「往年慣例預估・示範」；聯網模式改查 Nasdaq 公開日曆，不混入此清單）
 DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
+    CalendarEvent(
+        event_date="2027-01-14",
+        title="TSM 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="TSM",
+        expected_gap_atr_mult=4.0,
+        impact_note=MAJOR_AI_IMPACT_NOTES["TSM"],
+        source="demo",
+        local_time="pre_market",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-01-27",
+        title="MSFT 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="MSFT",
+        expected_gap_atr_mult=3.5,
+        impact_note=MAJOR_AI_IMPACT_NOTES["MSFT"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-01-27",
+        title="META 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="META",
+        expected_gap_atr_mult=4.0,
+        impact_note=MAJOR_AI_IMPACT_NOTES["META"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
     CalendarEvent(
         event_date="2027-01-28",
         title="TSLA 季度財報（往年慣例預估・示範）",
@@ -408,12 +528,56 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
         local_tz="America/New_York",
     ),
     CalendarEvent(
+        event_date="2027-02-02",
+        title="AMD 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="AMD",
+        expected_gap_atr_mult=4.5,
+        impact_note=MAJOR_AI_IMPACT_NOTES["AMD"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-02-03",
+        title="GOOGL 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="GOOGL",
+        expected_gap_atr_mult=3.5,
+        impact_note=MAJOR_AI_IMPACT_NOTES["GOOGL"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-02-04",
+        title="AMZN 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="AMZN",
+        expected_gap_atr_mult=3.5,
+        impact_note=MAJOR_AI_IMPACT_NOTES["AMZN"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
         event_date="2027-02-24",
         title="NVDA 季度財報（往年慣例預估・示範）",
         category="公司財報",
         symbol="NVDA",
         expected_gap_atr_mult=4.5,
-        impact_note="AI 資本支出與半導體景氣風向球，常連動 TQQQ 與大盤科技板塊大幅跳空。",
+        impact_note=MAJOR_AI_IMPACT_NOTES["NVDA"],
+        source="demo",
+        local_time="after_hours",
+        local_tz="America/New_York",
+    ),
+    CalendarEvent(
+        event_date="2027-03-04",
+        title="AVGO 季度財報（往年慣例預估・示範）",
+        category="公司財報",
+        symbol="AVGO",
+        expected_gap_atr_mult=4.0,
+        impact_note=MAJOR_AI_IMPACT_NOTES["AVGO"],
         source="demo",
         local_time="after_hours",
         local_tz="America/New_York",
@@ -421,7 +585,9 @@ DEMO_EARNINGS_CALENDAR: List[CalendarEvent] = [
 ]
 
 # 向後相容別名（demo 預設完整清單）
-DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = DEFAULT_MACRO_CALENDAR + DEMO_EARNINGS_CALENDAR
+DEFAULT_UPCOMING_CALENDAR: List[CalendarEvent] = (
+    DEFAULT_MACRO_CALENDAR + DEFAULT_SUMMIT_CALENDAR + DEMO_EARNINGS_CALENDAR
+)
 
 
 class MacroContextProvider:
@@ -602,12 +768,12 @@ class MacroContextProvider:
         return iso_date, src_code, last_rep
 
     def fetch_live_earnings_events(self, symbols: List[str]) -> List[CalendarEvent]:
-        """於聯網模式並發查詢目前持倉個股財報日（官方公告優先，未公告個股依前季財報日推算並誠實標註）。"""
+        """於聯網模式並發查詢目前持倉與大型 AI 指標個股財報日（官方公告優先，未公告個股依前季財報日推算並誠實標註）。"""
         clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip() and "." not in s and "/" not in s})
         if not clean_syms:
             return []
         results: Dict[str, Tuple[Optional[str], str, Optional[str]]] = {}
-        with ThreadPoolExecutor(max_workers=min(6, len(clean_syms))) as ex:
+        with ThreadPoolExecutor(max_workers=min(8, len(clean_syms))) as ex:
             futs = {sym: ex.submit(self._fetch_nasdaq_earnings_info, sym) for sym in clean_syms}
             for sym, fut in futs.items():
                 try:
@@ -619,7 +785,9 @@ class MacroContextProvider:
             ev_date, src_code, last_rep = results.get(sym, (None, "missing", None))
             if not ev_date:
                 continue
+            ai_note = MAJOR_AI_IMPACT_NOTES.get(sym)
             if src_code == "estimated_cycle":
+                base_note = f"因 {sym} 尚未正式公告下次財報日，依前季實際財報日 ({last_rep}) + 91 天週期推算（實際日期以公司官方 IR 為準）。"
                 events.append(
                     CalendarEvent(
                         event_date=ev_date,
@@ -627,7 +795,7 @@ class MacroContextProvider:
                         category="公司財報",
                         symbol=sym,
                         expected_gap_atr_mult=4.0,
-                        impact_note=f"因 {sym} 尚未正式公告下次財報日，依前季實際財報日 ({last_rep}) + 91 天週期推算（實際日期以公司官方 IR 為準）。",
+                        impact_note=f"{ai_note} {base_note}" if ai_note else base_note,
                         source="estimated_cycle",
                     )
                 )
@@ -639,7 +807,7 @@ class MacroContextProvider:
                         category="公司財報",
                         symbol=sym,
                         expected_gap_atr_mult=4.0,
-                        impact_note=f"{sym} 財報公布前後隔夜波動常放大至 3~5x ATR（實際時點以公司官方 IR 公告為準）。",
+                        impact_note=ai_note or f"{sym} 財報公布前後隔夜波動常放大至 3~5x ATR（實際時點以公司官方 IR 公告為準）。",
                         source="nasdaq",
                     )
                 )
@@ -651,16 +819,28 @@ class MacroContextProvider:
         days_ahead: int = 90,
         today: Optional[date] = None,
         data_mode: str = "demo",
+        include_major_ai: bool = True,
     ) -> List[CalendarEvent]:
         ref_day = today or datetime.now(_TAIPEI_TZ).date()
         held_list = list(held_symbols or [])
         held_set = {s.upper() for s in held_list}
 
         if data_mode == "live":
-            live_earnings = self.fetch_live_earnings_events(held_list)
-            all_events = list(DEFAULT_MACRO_CALENDAR) + live_earnings + list(self.custom_calendar_events)
+            query_syms = list(held_list) + (list(MAJOR_AI_EARNINGS_SYMBOLS) if include_major_ai else [])
+            live_earnings = self.fetch_live_earnings_events(query_syms)
+            all_events = (
+                list(DEFAULT_MACRO_CALENDAR)
+                + list(DEFAULT_SUMMIT_CALENDAR)
+                + live_earnings
+                + list(self.custom_calendar_events)
+            )
         else:
-            all_events = list(DEFAULT_MACRO_CALENDAR) + list(DEMO_EARNINGS_CALENDAR) + list(self.custom_calendar_events)
+            all_events = (
+                list(DEFAULT_MACRO_CALENDAR)
+                + list(DEFAULT_SUMMIT_CALENDAR)
+                + list(DEMO_EARNINGS_CALENDAR)
+                + list(self.custom_calendar_events)
+            )
 
         upcoming: List[CalendarEvent] = []
         for ev in all_events:
